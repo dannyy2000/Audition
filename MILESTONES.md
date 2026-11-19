@@ -21,7 +21,7 @@ The part no other UHI11 entry has: zero-capital ghost auditions with a luck-corr
 | Thu 19 | Toolchain: v4-core, OZ uniswap-hooks v1.2.1, smoke test, CI | ✅ |
 | Thu 19 | E1 luck simulation (`research/e1_luck.py`), bars reproduced | ✅ |
 | Thu 19 | `GhostMath`: ghost value at a price, sizing from capital, exact fees from fee growth inside the range; checked against real v4 positions | ✅ |
-| Fri 20 | `AuditionHook` (minimal): hook is the only LP with a full-range base layer, TWAP oracle, fee-growth snapshots at ghost-grid ticks | ⬜ |
+| Fri 20 | `AuditionHook` (minimal): hook is the only LP with a full-range base layer, fees kept in the vault, donations blocked, TWAP oracle, fee-growth snapshots at ghost-grid ticks; ghost fees match a real position in a twin pool | ✅ |
 | Sat 21 | R1 attack test: with the ghost liquidity cap, wash trading to inflate a ghost costs at least what it gains (fees go to depositors) | ⬜ |
 | Sat 21 | **AI agent v0** (off-chain, Python): reads pool stats, proposes a range plus a one-line reason; runs on replayed ETH/USDC prices | ⬜ |
 | Sun 22 | `ContestRegistry`: slots, entry stake, hourly commit-reveal, daily close, t-stat, checkpoint promotion | ⬜ |
@@ -63,9 +63,19 @@ The part no other UHI11 entry has: zero-capital ghost auditions with a luck-corr
 - **Ghost fees are exact, not modelled (Nov 19).** In v4 every swap step adds `fee / liquidity` to `feeGrowthGlobal`, and the fee is proportional to `liquidity × price move`, so fee growth per unit of liquidity depends only on the price path. A ghost with liquidity L in [a, b] earns `L × fee growth inside [a, b]`, computed the same way v4 does for real positions. The hook snapshots fee growth whenever the price crosses a tick on a coarse ghost grid, and ghost ranges must sit on that grid. Proven in `test/GhostMath.t.sol`: same fee growth at 70× different liquidity, and ghost fees equal a real position's collected fees to the wei.
 - **The vault always keeps a full-range base layer.** With zero liquidity at the current price, v4 moves the price for free and fee growth stops. A base layer means every price move pays fees.
 - **R1 correction: the ghost liquidity cap (option a) is needed.** A wash trade costs `fee × vault liquidity × move` but adds `fee × ghost liquidity × move` to a ghost's score. Capping each ghost's liquidity at ρ × the vault's time-weighted liquidity in its range makes cost ≥ gain / ρ, and the cost is paid to depositors. This also keeps ghosts in the "small extra LP" regime where the scoring is exact. (Earlier note that R1 "mostly goes away" was wrong.)
+- **Mid-swap grid crossings are interpolated (Nov 19).** The hook only sees each swap's start and end. Because fee growth grows in exact proportion to sqrt(price) on the way up and 1/sqrt(price) on the way down, the hook interpolates fee growth at each grid tick a swap passes through. Without this, a ghost whose whole range is crossed by one swap would be credited zero. Tested against a twin pool holding a real position (`test/AuditionHook.t.sol`).
+- **Donations are blocked.** A donation moves the fee meter without any price movement, which would hand ghosts free score.
+- **Oracle wiring:** OZ's `BaseOracleHook` can't be inherited alongside `BaseCustomAccounting` (both declare `error PoolNotInitialized()`), so `AuditionHook` uses the same Panoptic-derived `Oracle` library directly, wired the way `BaseOracleHook` does it.
 - **Research and AI agent:** Python 3 + numpy/scipy in `research/` and `agent/`.
 - **Frontend:** React + viem dashboard reading contract state, in `frontend/`.
 - **Deploy target:** Unichain Sepolia.
+
+## README corrections queued for the Monday pass
+
+- §3.1: `AuditionHook` is built on `BaseCustomAccounting` plus the Panoptic `Oracle` library, not `BaseOracleHook`.
+- §3.4 and §6 R1: ghost fees are exact (fee growth inside the ghost's range), not modelled from the price path; option (a), the ghost liquidity cap, is the R1 defence.
+- §4 and §7 E1: the ~4% false-promotion figure assumes at most S contestants per season.
+- §7: the LLM agent is core scope, not a stretch goal.
 
 ## Results so far
 
