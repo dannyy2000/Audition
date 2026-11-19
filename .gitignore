@@ -1,0 +1,21 @@
+# Compiler files
+cache/
+out/
+
+# Ignores development broadcast logs
+!/broadcast
+/broadcast/*/31337/
+/broadcast/**/dry-run/
+
+# Docs
+docs/
+
+# Dotenv file
+.env
+
+# Research data pulls (large; regenerate with scripts in research/)
+research/data/
+__pycache__/
+
+# Private handoff notes (competitor analysis)
+MEMORY.md
