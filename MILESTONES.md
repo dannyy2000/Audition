@@ -20,9 +20,9 @@ The part no other UHI11 entry has: zero-capital ghost auditions with a luck-corr
 |---|---|---|
 | Thu 19 | Toolchain: v4-core, OZ uniswap-hooks v1.2.1, smoke test, CI | ✅ |
 | Thu 19 | E1 luck simulation (`research/e1_luck.py`), bars reproduced | ✅ |
-| Fri 20 | `GhostMath`: value a ghost range at TWAP; synthetic ghost fees from the hook's volume records | ⬜ |
-| Fri 20 | `AuditionHook` (minimal): hook is the only LP, TWAP oracle, per-swap volume records | ⬜ |
-| Sat 21 | R1 attack test: wash trading to inflate a ghost costs at least what it gains (fees go to depositors) | ⬜ |
+| Thu 19 | `GhostMath`: ghost value at a price, sizing from capital, exact fees from fee growth inside the range; checked against real v4 positions | ✅ |
+| Fri 20 | `AuditionHook` (minimal): hook is the only LP with a full-range base layer, TWAP oracle, fee-growth snapshots at ghost-grid ticks | ⬜ |
+| Sat 21 | R1 attack test: with the ghost liquidity cap, wash trading to inflate a ghost costs at least what it gains (fees go to depositors) | ⬜ |
 | Sat 21 | **AI agent v0** (off-chain, Python): reads pool stats, proposes a range plus a one-line reason; runs on replayed ETH/USDC prices | ⬜ |
 | Sun 22 | `ContestRegistry`: slots, entry stake, hourly commit-reveal, daily close, t-stat, checkpoint promotion | ⬜ |
 | Mon 23 | Full-season Foundry test: no-skill bots stay unpromoted, a skilled bot gets promoted | ⬜ |
@@ -59,7 +59,10 @@ The part no other UHI11 entry has: zero-capital ghost auditions with a luck-corr
 
 ## Decisions
 
-- **Pool model:** the hook is the only LP (`BaseCustomAccounting` blocks outside liquidity). Ghost fees cannot come from `getFeeGrowthInside`, because fees only accrue where real liquidity sits, so ghosts are credited synthetically from the hook's own swap-volume and TWAP records (R1 option b). Wash-trading fees all go to depositors.
+- **Pool model:** the hook is the only LP (`BaseCustomAccounting` blocks outside liquidity), so JIT is impossible.
+- **Ghost fees are exact, not modelled (Nov 19).** In v4 every swap step adds `fee / liquidity` to `feeGrowthGlobal`, and the fee is proportional to `liquidity × price move`, so fee growth per unit of liquidity depends only on the price path. A ghost with liquidity L in [a, b] earns `L × fee growth inside [a, b]`, computed the same way v4 does for real positions. The hook snapshots fee growth whenever the price crosses a tick on a coarse ghost grid, and ghost ranges must sit on that grid. Proven in `test/GhostMath.t.sol`: same fee growth at 70× different liquidity, and ghost fees equal a real position's collected fees to the wei.
+- **The vault always keeps a full-range base layer.** With zero liquidity at the current price, v4 moves the price for free and fee growth stops. A base layer means every price move pays fees.
+- **R1 correction: the ghost liquidity cap (option a) is needed.** A wash trade costs `fee × vault liquidity × move` but adds `fee × ghost liquidity × move` to a ghost's score. Capping each ghost's liquidity at ρ × the vault's time-weighted liquidity in its range makes cost ≥ gain / ρ, and the cost is paid to depositors. This also keeps ghosts in the "small extra LP" regime where the scoring is exact. (Earlier note that R1 "mostly goes away" was wrong.)
 - **Research and AI agent:** Python 3 + numpy/scipy in `research/` and `agent/`.
 - **Frontend:** React + viem dashboard reading contract state, in `frontend/`.
 - **Deploy target:** Unichain Sepolia.
