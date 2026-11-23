@@ -80,7 +80,7 @@ contract R1WashTradeTest is Test, Deployers {
     }
 
     function test_washTrading_capDecidesWhetherTheAttackPays() public {
-        (uint256 gainHalf, uint256 gainCapped, uint256 gainUncapped, uint256 cost) = _playEpochTwice();
+        (uint256 gainHalf, uint256 gainCapped, uint256 gainUncapped, uint256 cost) = _playEpochTwice(false);
 
         console2.log("attacker cost (token1 wei):", cost);
         console2.log("ghost gain, rho = 0.5:     ", gainHalf);
@@ -99,7 +99,7 @@ contract R1WashTradeTest is Test, Deployers {
 
     /// The ratio matches the theory: gain / cost = ghost liquidity / vault liquidity.
     function test_gainToCostRatioMatchesLiquidityRatio() public {
-        (,, uint256 gainUncapped, uint256 cost) = _playEpochTwice();
+        (,, uint256 gainUncapped, uint256 cost) = _playEpochTwice(false);
         uint160 sqrtStart = TickMath.getSqrtPriceAtTick(hook.boundaryTick(epoch));
         uint128 ghostLiquidity = GhostMath.liquidityFor(
             CAPITAL, sqrtStart, TickMath.getSqrtPriceAtTick(GHOST_LOWER), TickMath.getSqrtPriceAtTick(GHOST_UPPER)
@@ -111,9 +111,58 @@ contract R1WashTradeTest is Test, Deployers {
         assertApproxEqRel(measuredRatio, expectedRatio, 0.05e18); // within 5%
     }
 
+    /// A depositor pulls half the vault out before the wash trades. The cap uses the epoch's lowest vault liquidity,
+    /// so the bound still holds. (Capping by the epoch-start liquidity instead would let the ghost gain about twice
+    /// the attacker's cost at rho = 1.)
+    function test_withdrawalBeforeWashTrading_boundStillHolds() public {
+        (uint256 gainHalf, uint256 gainCapped,, uint256 cost) = _playEpochTwice(true);
+        console2.log("after withdrawal - cost:", cost);
+        console2.log("  gain rho = 0.5:       ", gainHalf);
+        console2.log("  gain rho = 1:         ", gainCapped);
+        assertApproxEqRel(gainCapped, cost, 0.01e18, "rho = 1 stays break-even");
+        assertLt(gainHalf, cost * 51 / 100, "rho = 0.5: attack loses money");
+    }
+
+    /// Depositing a large amount in the same epoch as the reveal can't raise the cap for the epoch being scored.
+    function test_depositBeforeRevealDoesNotChangeScore() public {
+        _toEpoch(epoch);
+        _organicFlow(epoch);
+        vm.startPrank(attacker);
+        for (uint256 i; i < ROUND_TRIPS; i++) {
+            _swapTo(TickMath.getSqrtPriceAtTick(500));
+            _swapTo(TickMath.getSqrtPriceAtTick(-500));
+        }
+        vm.stopPrank();
+        _toEpoch(epoch + 1);
+        int256 before = uncapped.epochReturnWad(epoch, GHOST_LOWER, GHOST_UPPER);
+        int256 beforeHalf = half.epochReturnWad(epoch, GHOST_LOWER, GHOST_UPPER);
+
+        // Whale deposit, 100x the vault, right before revealing.
+        vm.startPrank(attacker);
+        MockERC20(Currency.unwrap(currency0)).approve(address(hook), type(uint256).max);
+        MockERC20(Currency.unwrap(currency1)).approve(address(hook), type(uint256).max);
+        hook.addLiquidity(
+            BaseCustomAccounting.AddLiquidityParams(1000e18, 1000e18, 0, 0, type(uint256).max, 0, 0, bytes32(0))
+        );
+        vm.stopPrank();
+
+        assertEq(half.epochReturnWad(epoch, GHOST_LOWER, GHOST_UPPER), beforeHalf);
+        assertEq(uncapped.epochReturnWad(epoch, GHOST_LOWER, GHOST_UPPER), before);
+    }
+
     // ---------------------------------------------------------------
 
-    function _playEpochTwice()
+    function _withdrawHalf() internal {
+        hook.removeLiquidity(
+            BaseCustomAccounting.RemoveLiquidityParams(
+                hook.balanceOf(address(this)) / 2, 0, 0, type(uint256).max, 0, 0, bytes32(0)
+            )
+        );
+    }
+
+    /// @param withdrawHalfFirst In both worlds, the main depositor withdraws half the vault early in the epoch, so
+    /// wash trading runs against a thinner vault than the one at the epoch's start.
+    function _playEpochTwice(bool withdrawHalfFirst)
         internal
         returns (uint256 gainHalf, uint256 gainCapped, uint256 gainUncapped, uint256 cost)
     {
@@ -121,6 +170,7 @@ contract R1WashTradeTest is Test, Deployers {
 
         // World A: organic flow only.
         _toEpoch(epoch);
+        if (withdrawHalfFirst) _withdrawHalf();
         _organicFlow(epoch);
         _toEpoch(epoch + 1);
         int256 cleanHalf = half.epochReturnWad(epoch, GHOST_LOWER, GHOST_UPPER);
@@ -131,6 +181,7 @@ contract R1WashTradeTest is Test, Deployers {
 
         // World B: same organic flow, plus wash round-trips inside the ghost's range.
         _toEpoch(epoch);
+        if (withdrawHalfFirst) _withdrawHalf();
         _organicFlow(epoch);
         uint160 endPrice = _price();
         uint256 before0 = currency0.balanceOf(attacker);

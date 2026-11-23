@@ -68,7 +68,7 @@ It turns *"trust my backtest"* into ***"prove it live, then put money behind it.
 
 | Contract | Responsibility |
 |---|---|
-| `AuditionHook` | Built on OpenZeppelin `BaseCustomAccounting` and `BaseOracleHook`. Owns the vault's real liquidity position, records a TWAP oracle, enforces manager guardrails and the migration guard. |
+| `AuditionHook` | Built on OpenZeppelin `BaseCustomAccounting` plus the Panoptic-derived `Oracle` library from OpenZeppelin uniswap-hooks (`BaseOracleHook` itself can't be inherited alongside `BaseCustomAccounting`: both declare `error PoolNotInitialized()`). Owns the vault's real liquidity position, records a TWAP oracle, snapshots fee growth for ghost scoring, enforces manager guardrails and the migration guard. |
 | `AuditionVault` | Depositor shares, a deposit and withdrawal queue processed at settlement, high-water mark, fee ledger |
 | `ContestRegistry` | Seasons, entry stakes, commit-reveal of ghost ranges, daily paired scores, checkpoint tests, promotion |
 | `BondManager` | Bond sizing, floor, capacity, tolerance band, slashing to depositors, release delay |
@@ -92,7 +92,7 @@ It turns *"trust my backtest"* into ***"prove it live, then put money behind it.
 ```
 
 1. **Season opens.** A fixed number of contestant slots, e.g. *S* = 16, each with an entry stake. The incumbent starts as a passive full-range position, which is also the benchmark.
-2. **Every epoch (1 hour):** contestants **commit** `hash(range, salt)` for the *next* epoch and **reveal** after it ends. Nobody can copy a leader's range in time, and nobody can react to a trade already in the mempool. A missed reveal scores as the worst case.
+2. **Every epoch (1 hour):** contestants **commit** `hash(range, salt, reason)` for the *next* epoch and **reveal** after it ends. Nobody can copy a leader's range in time, nobody can react to a trade already in the mempool, and an AI agent's stated reason is locked in before the result is known. A missed reveal scores −100% (the whole epoch's capital), the worst any range can do, so withholding a bad result never beats revealing it.
 3. **Every day:** a keeper (anyone, for a tip) closes the day. Each ghost and the incumbent are scored on the same price path, and the paired difference `d = ghost − incumbent` is stored.
 4. **Checkpoints (days 21, 28, 35, 42):** if a challenger's paired t-statistic clears the bar (§4), it's promoted provisionally.
 5. **Bond window:** the winner posts its bond (§5). If it doesn't, the next qualified challenger takes the slot, or the incumbent stays.
@@ -113,7 +113,7 @@ It turns *"trust my backtest"* into ***"prove it live, then put money behind it.
 - **Prices** come from a time-weighted average (TWAP) recorded by the hook, never the spot price.
 - **Benchmark:** a virtual passive full-range position with the same starting capital. It's credited with real fees via `StateLibrary.getFeeGrowthGlobals` and valued at the TWAP.
 - **Live vault:** real fees via `StateLibrary.getFeeGrowthInside`, plus real holdings valued at the TWAP.
-- **Ghosts:** see the open research question R1 in §6. How ghost fees are credited is the most security-sensitive design choice, and it's tested first.
+- **Ghosts:** fees are **exact, not modelled**. In v4, every swap step adds `fee ÷ liquidity` to the pool's fee growth, and the fee is proportional to `liquidity × price move`, so fee growth per unit of liquidity depends only on the price path. A ghost with liquidity *L* in its range earns *L* × the fee growth inside that range, exactly as v4 pays a real position. The hook snapshots fee growth on a coarse tick grid (interpolating crossings within a swap) and at every epoch boundary, so a range revealed after its epoch can still be scored. Each ghost starts every epoch with the same capital, and its liquidity is capped to stop wash trading (§6, R1).
 
 ---
 
@@ -134,12 +134,14 @@ Audition's rule:
 | 10 | 3.46 | 3.33 | 3.27 | 3.22 |
 | 16 | 3.66 | 3.52 | 3.44 | 3.39 |
 
-**Early simulation** (random-return model; to be reproduced in Experiment E1):
+**Simulation** (Experiment E1, `research/e1_luck.py`: no-skill contestants, i.i.d. daily scores, 42 days, 2,000 seasons):
 
-| Rule | 100 no-skill bots over 42 epochs |
-|---|---|
-| A naive rule ("mean beats 1 standard error, checked every epoch") | **~54 of 100** bots "prove" skill at least once; fake winners in **every** season |
-| Audition's rule | At least one false promotion in **~4%** of seasons |
+| Rule | Seasons with at least one false promotion | False promotions per season |
+|---|---|---|
+| A naive rule ("mean beats 1 standard error, checked every epoch"), 16 contestants | **100%** | 9.3 of 16 |
+| Audition's rule, 16 contestants, *S* = 16 | **3.8%** | 0.04 |
+
+The ~4% holds because a season has at most *S* contestants, which is what the fixed slot count enforces. (100 contestants judged against a bar set for *S* = 16 would see a false promotion in 19% of seasons.) Under the naive rule, ~54 of 100 no-skill bots "prove" skill at least once.
 
 ---
 
@@ -193,16 +195,22 @@ Fee       = φ × positive excess above the high-water mark
 | Fake low audition volatility to get a small bond | Bond floor `b_min` | Designed |
 | Deposit just before a known slash to capture it | Deposits and withdrawals queued to settlement boundaries; period snapshots | Designed |
 | Closet indexing | Can't clear the promotion bar, so gets replaced | Designed |
-| **R1: wash-trade to inflate a ghost's fee score** | See below | 🧪 **Testing first** |
+| **R1: wash-trade to inflate a ghost's fee score** | Ghost liquidity capped at ρ = 0.5 × the vault's lowest liquidity during the epoch; see below | ✅ **Tested** (`test/R1WashTrade.t.sol`) |
 | **R2: real strategies may be too noisy to promote in weeks** | See below | 🧪 **Measuring first** |
 
-**R1: ghost fee inflation.** A ghost isn't real liquidity. If ghosts are credited with the pool's per-unit fee growth, an attacker can wash-trade through a small real position in the same range and recover most of the fees as an LP. Our analysis suggests:
+**R1: ghost fee inflation.** A ghost isn't real liquidity, so an attacker can wash-trade inside its range to inflate its fee score. The hook is the pool's only LP, so every wash-trading fee goes to the vault. Our analysis:
 
-> **cost of the attack ÷ score gained ≈ other LPs' in-range liquidity ÷ ghost liquidity**
+> **score gained ÷ cost of the attack = ghost liquidity ÷ the vault's liquidity at the time**
 
-The attacker's own liquidity cancels out. Two candidate defences will be compared in a Foundry attack test:
-- **(a)** cap each ghost's liquidity at a fraction of the pool's **time-weighted** in-range liquidity, plus a minimum width, so the attack costs a multiple of what it gains
-- **(b)** credit ghost fees from the TWAP price path instead of raw fee counters
+The defence is option (a): **cap each ghost's liquidity at ρ × the lowest vault liquidity at any moment of the epoch**, so the attack costs at least 1/ρ times what it gains, paid to depositors. Using the epoch's minimum means a withdrawal before wash trading, or a deposit just before a reveal, can't loosen the bound. Measured in a Foundry attack test that plays the same hour with and without 20 wash round-trips:
+
+| Cap | Attacker pays | Ghost gains | Result |
+|---|---|---|---|
+| None | 0.060 | 1.018 | Attack is **17× profitable** |
+| ρ = 1 | 0.060 | 0.060 | Break-even |
+| **ρ = 0.5 (default)** | 0.060 | 0.030 | Attack **loses money**: each unit of fake score costs 2, paid to depositors |
+
+The measured gain ÷ cost (16.94) matches the liquidity ratio the formula predicts (16.90). **Limit:** an attacker who is also a vault depositor gets back their share of the wash fees, which weakens the bound by that share. Settlement-boundary deposits and withdrawals narrow this.
 
 **R2: statistical power.** Days needed to prove skill ≈ (bar ÷ daily information ratio)². This is fine at a daily IR of 0.6 (~30 days), impossible at 0.1 (~1,000 days). We measure the real daily IR of sensible strategies against passive on replayed ETH/USDC data before fixing season length and α. Because the bond insures depositors against a mistaken promotion, a looser bar may be justified, and that trade-off will be documented.
 
@@ -212,7 +220,7 @@ The attacker's own liquidity cancels out. Two candidate defences will be compare
 
 | # | Experiment | Pass criterion |
 |---|---|---|
-| E1 | **100 random bots** audition for a season, Audition's rule vs a naive rule | Audition: no false promotion in ≥ 95% of seeds |
+| E1 | **No-skill bots** fill a season's *S* slots, Audition's rule vs a naive rule, 2,000 seasons | Audition: no false promotion in ≥ 95% of seasons (measured: 96.2%) |
 | E2 | **Overfit bot**: great backtest, then a live audition | Not promoted: *"backtest +X%, audition −Y%"* |
 | E3 | **Real-data replay**: three strategies vs incumbent vs benchmark, full lifecycle | Promotion, bond, a fee, a slash and a migration, all on real prices |
 | E4 | **Bond fairness**: skilled-but-noisy vs unskilled manager | The skilled manager isn't wrongly slashed on average; the unskilled one is |
@@ -222,7 +230,7 @@ The attacker's own liquidity cancels out. Two candidate defences will be compare
 **Contestants used in the experiments:**
 1. **Volatility bot:** range width = k × realised volatility.
 2. **Overfit bot:** parameters grid-searched on early history, then auditioned on later history.
-3. **LLM agent** (stretch goal): reads pool statistics through tools and outputs a range with a one-line reason. It's logged, and treated as untrusted like everyone else.
+3. **LLM agent** (core): Claude reads relative pool statistics (no dates, asset name or absolute price, to limit look-ahead from memorised history) and outputs a range with a one-line reason. The reason is part of its on-chain commitment, it's logged, and it's treated as untrusted like everyone else: the same guardrails apply.
 
 ---
 
@@ -281,7 +289,7 @@ Already cloned without `--recursive`? Run `git submodule update --init --recursi
 
 ## 12. Credits
 
-- [OpenZeppelin Uniswap Hooks](https://github.com/OpenZeppelin/uniswap-hooks) v1.2.1: `BaseHook`, `BaseCustomAccounting`, `BaseOracleHook` (Panoptic-derived oracle)
+- [OpenZeppelin Uniswap Hooks](https://github.com/OpenZeppelin/uniswap-hooks) v1.2.1: `BaseHook`, `BaseCustomAccounting`, and the Panoptic-derived `Oracle` library (wired the way `BaseOracleHook` does it)
 - [Uniswap v4-core](https://github.com/Uniswap/v4-core) and [v4-periphery](https://github.com/Uniswap/v4-periphery)
 - [Foundry / forge-std](https://github.com/foundry-rs/forge-std)
 - [Numerai](https://numer.ai): the idea of staking on predictions scored on future data

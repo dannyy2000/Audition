@@ -18,13 +18,20 @@ import {GhostMath} from "./libraries/GhostMath.sol";
 /// - after each day: `closeDay()` turns epoch scores into the day's paired score d = sum(ghost - incumbent),
 ///   and on checkpoint days runs the promotion test.
 ///
+/// A missed reveal scores -100% (the whole epoch's capital). No range can lose more than that, so withholding a
+/// bad result never scores better than revealing it: there is no free option in commit-reveal.
+///
 /// Scoring: every ghost starts each epoch with the same `CAPITAL` (in token1) at the boundary TWAP price, buys
 /// as much liquidity in its range as that capital allows (capped, see below), and is valued at the next
 /// boundary's TWAP price plus the exact fees that liquidity would have earned. Uninvested capital is held in
 /// token1. The incumbent is the passive full-range position, scored the same way.
 ///
-/// R1 defence: ghost liquidity is capped at `LIQUIDITY_CAP_WAD` times the vault's real liquidity, so inflating a
-/// ghost's fees by wash trading costs the attacker at least 1/rho times the gain, paid to depositors.
+/// R1 defence: ghost liquidity is capped at `LIQUIDITY_CAP_WAD` (rho) times the lowest vault liquidity at any
+/// moment of the epoch. Wash trading pays fees on the vault's liquidity at the time, which is never below that
+/// minimum, so inflating a ghost's fees costs at least 1/rho times the gain, paid to the vault. Using the epoch
+/// minimum means a deposit just before a reveal, or a withdrawal just before wash trading, can't loosen the bound.
+/// Limit: an attacker who is also a vault depositor gets back their share of those fees, which weakens the bound
+/// by that share.
 contract ContestRegistry {
     error RegistrationClosed();
     error SeasonFull();
@@ -44,6 +51,9 @@ contract ContestRegistry {
 
     uint256 internal constant WAD = 1e18;
 
+    /// @notice What a missed reveal scores: losing the whole epoch's capital, the worst any range can do.
+    int256 public constant MISSED_REVEAL_RETURN_WAD = -1e18;
+
     struct Config {
         uint256 slots; // S: the bar is corrected for this many contestants, not for registrations
         uint256 startEpoch; // first scored epoch
@@ -58,7 +68,6 @@ contract ContestRegistry {
 
     struct EpochScore {
         int256 incumbentReturnWad;
-        int256 worstReturnWad; // what a missed reveal scores
         bool scored;
     }
 
@@ -197,8 +206,6 @@ contract ContestRegistry {
         returnWad = epochReturnWad(epoch, tickLower, tickUpper);
         revealed[msg.sender][epoch] = true;
         ghostReturnWad[msg.sender][epoch] = returnWad;
-        EpochScore storage s = epochScores[epoch];
-        if (returnWad < s.worstReturnWad) s.worstReturnWad = returnWad;
         emit Revealed(msg.sender, epoch, tickLower, tickUpper, returnWad, reason);
     }
 
@@ -235,7 +242,7 @@ contract ContestRegistry {
             for (uint256 e = first; e < end; e++) {
                 EpochScore memory s = epochScores[e];
                 if (!s.scored) continue; // no data for anyone: the epoch is void
-                int256 r = revealed[who][e] ? ghostReturnWad[who][e] : s.worstReturnWad;
+                int256 r = revealed[who][e] ? ghostReturnWad[who][e] : MISSED_REVEAL_RETURN_WAD;
                 d += r - s.incumbentReturnWad;
             }
             dailyScoreWad[who][day] = d;
@@ -296,7 +303,7 @@ contract ContestRegistry {
         uint160 sqrtB = TickMath.getSqrtPriceAtTick(tickUpper);
 
         uint128 liquidity = GhostMath.liquidityFor(CAPITAL, sqrtStart, sqrtA, sqrtB);
-        uint256 cap = Math.mulDiv(hook.baseLiquidity(), LIQUIDITY_CAP_WAD, WAD);
+        uint256 cap = Math.mulDiv(hook.epochSnapshot(epoch).minBaseLiquidity, LIQUIDITY_CAP_WAD, WAD);
         if (liquidity > cap) liquidity = uint128(cap);
         uint256 idle = CAPITAL - GhostMath.valueOf(liquidity, sqrtStart, sqrtA, sqrtB);
 
@@ -331,7 +338,7 @@ contract ContestRegistry {
         EpochScore storage s = epochScores[epoch];
         if (s.scored) return;
         int256 r = epochReturnWad(epoch, INCUMBENT_LOWER, INCUMBENT_UPPER);
-        (s.incumbentReturnWad, s.worstReturnWad, s.scored) = (r, r, true);
+        (s.incumbentReturnWad, s.scored) = (r, true);
         emit EpochScored(epoch, r);
     }
 

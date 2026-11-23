@@ -74,6 +74,7 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
         int56 tickCumulative; // oracle tick cumulative at the boundary time
         int24 tick;
         bool recorded;
+        uint128 minBaseLiquidity; // lowest vault liquidity at any moment of the epoch (caps ghost liquidity, R1)
     }
 
     mapping(uint256 epoch => EpochSnapshot) internal _epochSnapshots;
@@ -345,6 +346,10 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
     /// @notice Record the current epoch's boundary state if nobody has yet. Anyone can call; keepers and the
     /// contest registry do so every epoch so that quiet epochs (no swaps) still get a snapshot.
     function checkpoint() external {
+        _checkpointNow();
+    }
+
+    function _checkpointNow() private {
         (, int24 tick,,) = poolManager.getSlot0(poolKey().toId());
         (uint256 growth0, uint256 growth1) = poolManager.getFeeGrowthGlobals(poolKey().toId());
         _checkpoint(tick, growth0, growth1);
@@ -360,7 +365,7 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
         );
         // The tick has not changed since the boundary, so step the cumulative back to the boundary time.
         int56 cumulative = cumulativeNow - int56(tick) * int56(uint56(block.timestamp - epochStart(epoch)));
-        _epochSnapshots[epoch] = EpochSnapshot(growth0, growth1, cumulative, tick, true);
+        _epochSnapshots[epoch] = EpochSnapshot(growth0, growth1, cumulative, tick, true, baseLiquidity());
         emit EpochCheckpointed(epoch, tick, cumulative);
     }
 
@@ -461,6 +466,28 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
     // ---------------------------------------------------------------
     // Vault liquidity (base layer)
     // ---------------------------------------------------------------
+
+    /// @notice Deposit into the base layer. Records the epoch snapshot first (a deposit changes pool state
+    /// without a swap), then tracks the epoch's lowest vault liquidity.
+    function addLiquidity(AddLiquidityParams calldata params) public payable override returns (BalanceDelta delta) {
+        _checkpointNow();
+        delta = super.addLiquidity(params);
+        _trackMinLiquidity();
+    }
+
+    /// @notice Withdraw from the base layer. A withdrawal lowers the epoch's minimum vault liquidity, and with
+    /// it the cap on ghost liquidity, so withdrawing before wash trading can't loosen the R1 bound.
+    function removeLiquidity(RemoveLiquidityParams calldata params) public override returns (BalanceDelta delta) {
+        _checkpointNow();
+        delta = super.removeLiquidity(params);
+        _trackMinLiquidity();
+    }
+
+    function _trackMinLiquidity() private {
+        EpochSnapshot storage s = _epochSnapshots[currentEpoch()];
+        uint128 liquidity = baseLiquidity();
+        if (liquidity < s.minBaseLiquidity) s.minBaseLiquidity = liquidity;
+    }
 
     /// @notice Liquidity in the hook's full-range base position.
     function baseLiquidity() public view returns (uint128) {

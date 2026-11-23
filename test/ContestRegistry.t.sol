@@ -109,7 +109,7 @@ contract ContestRegistryTest is Test, Deployers {
             assertLt(registry.tStatWad(players[i]), int256(registry.barsWad(3)), "no-skill contestant below bar");
         }
 
-        // A missed reveal scores the epoch's worst return, so lazy never beats anyone that revealed.
+        // A missed reveal scores -100%, so lazy never beats anyone that revealed.
         for (uint256 day; day < registry.SEASON_DAYS(); day++) {
             assertLe(registry.dailyScoreWad(lazy, day), registry.dailyScoreWad(random1, day));
             assertLe(registry.dailyScoreWad(lazy, day), registry.dailyScoreWad(skilled, day));
@@ -141,8 +141,34 @@ contract ContestRegistryTest is Test, Deployers {
         _market(start);
         _toEpoch(start + 1);
         int256 r = _reveal(skilled, start, "copy the benchmark");
-        (int256 incumbent,,) = registry.epochScores(start);
+        (int256 incumbent,) = registry.epochScores(start);
         assertEq(r, incumbent);
+    }
+
+    /// Withholding a bad result never beats revealing it: a missed reveal scores -100%, the worst any range can do.
+    /// The same day is played twice; random1 holds a range that loses to the incumbent in this market.
+    function test_withholdingABadRevealNeverHelps() public {
+        uint256 start = registry.START_EPOCH();
+        uint256 snapshot = vm.snapshotState();
+        int256 revealedScore = _playDayWithBadRange(start, true);
+        vm.revertToState(snapshot);
+        int256 withheldScore = _playDayWithBadRange(start, false);
+
+        assertLt(revealedScore, 0, "the range really is bad");
+        assertGt(revealedScore, withheldScore, "revealing beats withholding");
+        assertEq(registry.MISSED_REVEAL_RETURN_WAD(), -1e18);
+    }
+
+    function _playDayWithBadRange(uint256 start, bool reveal) internal returns (int256) {
+        for (uint256 e = start - 1; e <= start + EPOCHS_PER_DAY + 1; e++) {
+            _toEpoch(e);
+            if (reveal && e > start && e <= start + EPOCHS_PER_DAY) _reveal(random1, e - 1, "bad");
+            registry.scorePrevious();
+            if (e + 1 >= start && e + 1 < start + EPOCHS_PER_DAY) _commit(random1, e + 1, 4800, 6000, "bad");
+            if (e < start + EPOCHS_PER_DAY) _market(e);
+        }
+        registry.closeDay();
+        return registry.dailyScoreWad(random1, 0);
     }
 
     // ---------------------------------------------------------------

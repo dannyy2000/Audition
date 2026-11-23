@@ -22,12 +22,12 @@ The part no other UHI11 entry has: zero-capital ghost auditions with a luck-corr
 | Thu 19 | E1 luck simulation (`research/e1_luck.py`), bars reproduced | ✅ |
 | Thu 19 | `GhostMath`: ghost value at a price, sizing from capital, exact fees from fee growth inside the range; checked against real v4 positions | ✅ |
 | Fri 20 | `AuditionHook` (minimal): hook is the only LP with a full-range base layer, fees kept in the vault, donations blocked, TWAP oracle, fee-growth snapshots at ghost-grid ticks; ghost fees match a real position in a twin pool | ✅ |
-| Mon 23 | R1 attack test (`test/R1WashTrade.t.sol`): same epoch played with and without 20 wash round-trips. Gain/cost = ghost liquidity / vault liquidity (predicted 16.90, measured 16.94). No cap: attack 17× profitable. ρ = 1: break-even. **ρ = 0.5: attacker pays 2× the fake score, to depositors** | ✅ |
+| Mon 23 | R1 attack test (`test/R1WashTrade.t.sol`): same epoch played with and without 20 wash round-trips. Gain/cost = ghost liquidity / vault liquidity (predicted 16.90, measured 16.94). No cap: attack 17× profitable. ρ = 1: break-even. **ρ = 0.5: attacker pays 2× the fake score, to depositors.** Also holds when a depositor withdraws half the vault before the wash trades (cap uses the epoch's minimum vault liquidity; without that fix the ghost gains 2× the cost), and a whale deposit right before the reveal doesn't change the score | ✅ |
 | Mon 23 | **AI agent v0** (`agent/`): Claude (`claude-opus-5-5`, structured JSON output, refusal fallback) proposes a range plus a one-line reason from relative statistics only (no dates, asset name or absolute price, to limit look-ahead from memorised history); same guardrails as on-chain; volatility bot baseline; hourly replay scored against passive full range with the on-chain formulas; decision log for the frontend. Runs offline (labelled stand-in rule) without an API key | ✅ |
 | — | Live Claude run and real ETH/USDC replay: needs an API key and `python3 research/fetch_prices.py` (this session's sandbox has no network) | ⬜ |
-| Mon 23 | `ContestRegistry`: slots, entry stake, hourly commit-reveal (reason included in the commitment), scoring vs the passive incumbent, missed reveal = worst, daily close, t-stat, checkpoint promotion | ✅ |
+| Mon 23 | `ContestRegistry`: slots, entry stake, hourly commit-reveal (reason included in the commitment), scoring vs the passive incumbent, missed reveal = −100% (so withholding a bad result never beats revealing it), daily close, t-stat, checkpoint promotion | ✅ |
 | Mon 23 | Hook: per-epoch boundary snapshots and two-epoch grid history, so ranges revealed after an epoch can still be scored; boundary price = previous epoch's TWAP | ✅ |
-| Mon 23 | Full-season Foundry test: skilled contestant promoted on day 3 (t = 52.1 vs bar 12.59), random contestants t = 0.66 and 0.87, non-revealer t = −19.6 | ✅ |
+| Mon 23 | Full-season Foundry test: skilled contestant promoted on day 3 (t = 52.1 vs bar 12.59), random contestants t = 0.66 and 0.87, non-revealer t = −2,883 (−100% for every missed hour) | ✅ |
 | Mon 23 | Write update 1 | ⬜ |
 
 ## Update 2 (Nov 30): money, live AI contestants, first frontend
@@ -64,7 +64,7 @@ The part no other UHI11 entry has: zero-capital ghost auditions with a luck-corr
 - **Pool model:** the hook is the only LP (`BaseCustomAccounting` blocks outside liquidity), so JIT is impossible.
 - **Ghost fees are exact, not modelled (Nov 19).** In v4 every swap step adds `fee / liquidity` to `feeGrowthGlobal`, and the fee is proportional to `liquidity × price move`, so fee growth per unit of liquidity depends only on the price path. A ghost with liquidity L in [a, b] earns `L × fee growth inside [a, b]`, computed the same way v4 does for real positions. The hook snapshots fee growth whenever the price crosses a tick on a coarse ghost grid, and ghost ranges must sit on that grid. Proven in `test/GhostMath.t.sol`: same fee growth at 70× different liquidity, and ghost fees equal a real position's collected fees to the wei.
 - **The vault always keeps a full-range base layer.** With zero liquidity at the current price, v4 moves the price for free and fee growth stops. A base layer means every price move pays fees.
-- **R1 correction: the ghost liquidity cap (option a) is needed.** A wash trade costs `fee × vault liquidity × move` but adds `fee × ghost liquidity × move` to a ghost's score. Capping each ghost's liquidity at ρ × the vault's liquidity makes cost ≥ gain / ρ, and the cost is paid to depositors. Measured: ρ = 1 is exactly break-even, so the default is **ρ = 0.5**. (Today the cap uses the vault's current base liquidity; time-weighting it comes with manager ranges in Update 2.) This also keeps ghosts in the "small extra LP" regime where the scoring is exact. (Earlier note that R1 "mostly goes away" was wrong.)
+- **R1 correction: the ghost liquidity cap (option a) is needed.** A wash trade costs `fee × vault liquidity × move` but adds `fee × ghost liquidity × move` to a ghost's score. Capping each ghost's liquidity at ρ × the vault's liquidity makes cost ≥ gain / ρ, and the cost is paid to depositors. Measured: ρ = 1 is exactly break-even, so the default is **ρ = 0.5**. The cap uses the **lowest vault liquidity at any moment of the epoch** (tracked by the hook on every deposit and withdrawal), because wash trades pay fees on the liquidity present at the time, which is never below that minimum. **Known limit:** an attacker who is also a vault depositor gets back their share of the wash fees, which weakens the bound by that share; the Update 2 vault (deposits and withdrawals only at settlement boundaries) narrows this, and it goes in the README's limitations. This also keeps ghosts in the "small extra LP" regime where the scoring is exact. (Earlier note that R1 "mostly goes away" was wrong.)
 - **Mid-swap grid crossings are interpolated (Nov 19).** The hook only sees each swap's start and end. Because fee growth grows in exact proportion to sqrt(price) on the way up and 1/sqrt(price) on the way down, the hook interpolates fee growth at each grid tick a swap passes through. Without this, a ghost whose whole range is crossed by one swap would be credited zero. Tested against a twin pool holding a real position (`test/AuditionHook.t.sol`).
 - **Donations are blocked.** A donation moves the fee meter without any price movement, which would hand ghosts free score.
 - **Oracle wiring:** OZ's `BaseOracleHook` can't be inherited alongside `BaseCustomAccounting` (both declare `error PoolNotInitialized()`), so `AuditionHook` uses the same Panoptic-derived `Oracle` library directly, wired the way `BaseOracleHook` does it.
@@ -73,6 +73,7 @@ The part no other UHI11 entry has: zero-capital ghost auditions with a luck-corr
 - **Deploy target:** Unichain Sepolia.
 
 - **Scoring a range revealed after the fact (Nov 23).** A reveal comes after its epoch, so the hook keeps what's needed to rebuild any grid range's fee growth at the start of the previous and current epoch: a snapshot at each epoch boundary (taken by the first swap of the epoch or by `checkpoint()`), and each grid tick's value before its first flip in each of its last two flip epochs. Valuation prices are the TWAP over the previous epoch, from consecutive snapshots of the oracle's tick cumulative.
+- **Audit pass (Nov 23), two fixes.** (1) A missed reveal used to score the epoch's worst *revealed* return, which made withholding a bad result a free option. It now scores −100%, which no range can do worse than (`test_withholdingABadRevealNeverHelps`). (2) The ghost liquidity cap used to read the vault's liquidity at reveal time, so a deposit in the same transaction as a reveal could raise it. It now uses the epoch's minimum (`test_withdrawalBeforeWashTrading_boundStillHolds`, `test_depositBeforeRevealDoesNotChangeScore`; the first was checked to fail with the fix removed).
 - **Promotion bars are computed off-chain** (Student-t quantiles) and passed to the registry at deployment.
 
 ### Gas (full-season test, 4 contestants, 4 epochs a day)
@@ -83,11 +84,12 @@ The part no other UHI11 entry has: zero-capital ghost auditions with a luck-corr
 | `reveal` (scores the epoch) | ~164k median, 265k max |
 | `closeDay` | ~300k–530k |
 
-## README corrections queued for the Monday pass
+## README corrections (done Nov 23)
 
 - §3.1: `AuditionHook` is built on `BaseCustomAccounting` plus the Panoptic `Oracle` library, not `BaseOracleHook`.
-- §3.4 and §6 R1: ghost fees are exact (fee growth inside the ghost's range), not modelled from the price path; option (a), the ghost liquidity cap, is the R1 defence.
-- §4 and §7 E1: the ~4% false-promotion figure assumes at most S contestants per season.
+- §3.2: commitment includes the reason; a missed reveal scores −100%.
+- §3.4 and §6 R1: ghost fees are exact; the R1 defence (ghost liquidity cap at the epoch's minimum vault liquidity) is tested, with the depositor-attacker limit stated.
+- §4 and §7 E1: measured E1 results; the ~4% assumes at most S contestants per season.
 - §7: the LLM agent is core scope, not a stretch goal.
 
 ## Results so far
