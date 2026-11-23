@@ -19,3 +19,6 @@ __pycache__/
 
 # Private handoff notes (competitor analysis)
 MEMORY.md
+
+# Agent decision logs
+agent/logs/
