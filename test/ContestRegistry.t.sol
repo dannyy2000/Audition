@@ -87,7 +87,7 @@ contract ContestRegistryTest is Test, Deployers {
             capital: 1e18,
             entryStake: STAKE,
             minWidth: 1200,
-            liquidityCapWad: 1e18,
+            liquidityCapWad: 0.5e18, // rho: see test/R1WashTrade.t.sol
             checkpointDays: checkpoints,
             barsWad: bars
         });
