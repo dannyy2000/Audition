@@ -55,9 +55,42 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
     error OffGrid();
     error ZeroLiquidity();
     error FirstDepositTooSmall();
+    error SnapshotMissing(uint256 epoch);
+    error HistoryExpired(uint256 epoch);
 
     /// @notice Ghost ranges must start and end on multiples of this many ticks.
     int24 public immutable GRID_SPACING;
+
+    /// @notice Length of one audition epoch, in seconds. Epoch 0 starts at `GENESIS`.
+    uint32 public immutable EPOCH_LENGTH;
+    uint64 public immutable GENESIS;
+
+    /// @notice Pool state at the start of an epoch. Recorded by the first swap of the epoch, or by anyone calling
+    /// `checkpoint()`. Nothing in the pool changes without a swap, so the state seen by the first touch of an
+    /// epoch is exactly the state at its boundary.
+    struct EpochSnapshot {
+        uint256 feeGrowth0X128;
+        uint256 feeGrowth1X128;
+        int56 tickCumulative; // oracle tick cumulative at the boundary time
+        int24 tick;
+        bool recorded;
+    }
+
+    mapping(uint256 epoch => EpochSnapshot) internal _epochSnapshots;
+
+    /// @notice For each grid tick, its `outside` values at the start of the last two epochs in which it flipped.
+    /// Enough to rebuild any ghost's fee growth at the start of the previous or current epoch, which is all a
+    /// reveal (allowed only in the epoch right after) needs.
+    struct GridHistory {
+        uint64 newerEpochPlusOne; // 0 = empty
+        uint64 olderEpochPlusOne;
+        uint256 newer0;
+        uint256 newer1;
+        uint256 older0;
+        uint256 older1;
+    }
+
+    mapping(int24 tick => GridHistory) internal _gridHistory;
 
     /// @notice Salt of the hook's full-range base position.
     bytes32 public constant BASE_SALT = bytes32(0);
@@ -98,13 +131,17 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
     event GridCrossed(int24 indexed tick, uint256 feeGrowth0X128, uint256 feeGrowth1X128);
     event IncreaseObservationCardinalityNext(uint16 previous, uint16 next);
 
-    constructor(IPoolManager _poolManager, int24 gridSpacing, int24 maxAbsTickDelta)
+    event EpochCheckpointed(uint256 indexed epoch, int24 tick, int56 tickCumulative);
+
+    constructor(IPoolManager _poolManager, int24 gridSpacing, int24 maxAbsTickDelta, uint32 epochLength)
         BaseHook(_poolManager)
         ERC20("Audition Vault Share", "AUDV")
     {
         if (gridSpacing <= 0) revert InvalidGridSpacing();
         GRID_SPACING = gridSpacing;
         MAX_ABS_TICK_DELTA = maxAbsTickDelta;
+        EPOCH_LENGTH = epochLength;
+        GENESIS = uint64(block.timestamp);
     }
 
     // ---------------------------------------------------------------
@@ -160,6 +197,9 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
         (uint160 sqrtPriceX96, int24 tick,,) = poolManager.getSlot0(id);
         (uint256 growth0, uint256 growth1) = poolManager.getFeeGrowthGlobals(id);
 
+        // First swap of an epoch: record the boundary state before this swap changes anything.
+        _checkpoint(tick, growth0, growth1);
+
         // Remember the starting state for afterSwap's grid crossings.
         _tstore(T_SQRT_PRICE, sqrtPriceX96);
         _tstore(T_TICK, uint256(int256(tick)));
@@ -209,9 +249,7 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
         view
         returns (uint256 inside0X128, uint256 inside1X128)
     {
-        if (tickLower >= tickUpper || tickLower % GRID_SPACING != 0 || tickUpper % GRID_SPACING != 0) {
-            revert OffGrid();
-        }
+        _checkGrid(tickLower, tickUpper);
         PoolId id = poolKey().toId();
         (, int24 tick,,) = poolManager.getSlot0(id);
         (uint256 global0, uint256 global1) = poolManager.getFeeGrowthGlobals(id);
@@ -268,9 +306,16 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
         }
     }
 
-    /// @dev Same as v4's Tick.cross: outside becomes global minus outside.
+    /// @dev Same as v4's Tick.cross: outside becomes global minus outside. On a tick's first flip in an epoch,
+    /// first save its current value: that is its value at the start of this epoch.
     function _flip(int24 tick, uint256 global0, uint256 global1) private {
         GridOutside storage o = gridOutside[tick];
+        GridHistory storage h = _gridHistory[tick];
+        uint64 epochPlusOne = uint64(currentEpoch() + 1);
+        if (h.newerEpochPlusOne != epochPlusOne) {
+            (h.olderEpochPlusOne, h.older0, h.older1) = (h.newerEpochPlusOne, h.newer0, h.newer1);
+            (h.newerEpochPlusOne, h.newer0, h.newer1) = (epochPlusOne, o.feeGrowth0X128, o.feeGrowth1X128);
+        }
         unchecked {
             o.feeGrowth0X128 = global0 - o.feeGrowth0X128;
             o.feeGrowth1X128 = global1 - o.feeGrowth1X128;
@@ -283,6 +328,95 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
         int24 compressed = tick / spacing;
         if (tick < 0 && tick % spacing != 0) compressed--;
         return compressed * spacing;
+    }
+
+    // ---------------------------------------------------------------
+    // Epochs
+    // ---------------------------------------------------------------
+
+    function currentEpoch() public view returns (uint256) {
+        return (block.timestamp - GENESIS) / EPOCH_LENGTH;
+    }
+
+    function epochStart(uint256 epoch) public view returns (uint256) {
+        return GENESIS + epoch * EPOCH_LENGTH;
+    }
+
+    /// @notice Record the current epoch's boundary state if nobody has yet. Anyone can call; keepers and the
+    /// contest registry do so every epoch so that quiet epochs (no swaps) still get a snapshot.
+    function checkpoint() external {
+        (, int24 tick,,) = poolManager.getSlot0(poolKey().toId());
+        (uint256 growth0, uint256 growth1) = poolManager.getFeeGrowthGlobals(poolKey().toId());
+        _checkpoint(tick, growth0, growth1);
+    }
+
+    function _checkpoint(int24 tick, uint256 growth0, uint256 growth1) private {
+        uint256 epoch = currentEpoch();
+        if (_epochSnapshots[epoch].recorded) return;
+        ObservationState memory state = oracleState;
+        if (state.cardinality == 0) revert PoolNotInitialized();
+        (int56 cumulativeNow,) = observations.observeSingle(
+            uint32(block.timestamp), 0, tick, state.index, state.cardinality, MAX_ABS_TICK_DELTA
+        );
+        // The tick has not changed since the boundary, so step the cumulative back to the boundary time.
+        int56 cumulative = cumulativeNow - int56(tick) * int56(uint56(block.timestamp - epochStart(epoch)));
+        _epochSnapshots[epoch] = EpochSnapshot(growth0, growth1, cumulative, tick, true);
+        emit EpochCheckpointed(epoch, tick, cumulative);
+    }
+
+    function epochSnapshot(uint256 epoch) public view returns (EpochSnapshot memory s) {
+        s = _epochSnapshots[epoch];
+        if (!s.recorded) revert SnapshotMissing(epoch);
+    }
+
+    /// @notice Price used for valuations at the start of `epoch`: the TWAP tick over the previous epoch.
+    /// Needs snapshots for `epoch - 1` and `epoch`. A price push inside one block barely moves an hour's average.
+    function boundaryTick(uint256 epoch) public view returns (int24) {
+        int56 delta = epochSnapshot(epoch).tickCumulative - epochSnapshot(epoch - 1).tickCumulative;
+        int56 w = int56(uint56(EPOCH_LENGTH));
+        int24 average = int24(delta / w);
+        if (delta < 0 && delta % w != 0) average--;
+        return average;
+    }
+
+    /// @notice Fee growth inside a grid-aligned range as it was at the start of `epoch`.
+    /// @dev Only the start of the current or previous epoch can be rebuilt (grid history keeps two epochs).
+    function ghostFeeGrowthInsideAt(uint256 epoch, int24 tickLower, int24 tickUpper)
+        public
+        view
+        returns (uint256 inside0X128, uint256 inside1X128)
+    {
+        _checkGrid(tickLower, tickUpper);
+        if (currentEpoch() > epoch + 1) revert HistoryExpired(epoch);
+        EpochSnapshot memory s = epochSnapshot(epoch);
+        GridOutside memory lower = _outsideAt(tickLower, epoch);
+        GridOutside memory upper = _outsideAt(tickUpper, epoch);
+        return GhostMath.feeGrowthInside(
+            s.tick,
+            tickLower,
+            tickUpper,
+            s.feeGrowth0X128,
+            s.feeGrowth1X128,
+            lower.feeGrowth0X128,
+            lower.feeGrowth1X128,
+            upper.feeGrowth0X128,
+            upper.feeGrowth1X128
+        );
+    }
+
+    /// @dev A grid tick's outside value at the start of `epoch`: the value saved at its first flip in the earliest
+    /// epoch >= `epoch` in which it flipped, or its current value if it has not flipped since.
+    function _outsideAt(int24 tick, uint256 epoch) private view returns (GridOutside memory) {
+        GridHistory storage h = _gridHistory[tick];
+        if (h.olderEpochPlusOne > epoch) return GridOutside(h.older0, h.older1);
+        if (h.newerEpochPlusOne > epoch) return GridOutside(h.newer0, h.newer1);
+        return gridOutside[tick];
+    }
+
+    function _checkGrid(int24 tickLower, int24 tickUpper) private view {
+        if (tickLower >= tickUpper || tickLower % GRID_SPACING != 0 || tickUpper % GRID_SPACING != 0) {
+            revert OffGrid();
+        }
     }
 
     // ---------------------------------------------------------------

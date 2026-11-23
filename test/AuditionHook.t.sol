@@ -51,7 +51,9 @@ contract AuditionHookTest is Test, Deployers {
                 | Hooks.BEFORE_DONATE_FLAG
         );
         address hookAddress = address(flags ^ (uint160(0x4444) << 144));
-        deployCodeTo("src/AuditionHook.sol:AuditionHook", abi.encode(manager, GRID, int24(9116)), hookAddress);
+        deployCodeTo(
+            "src/AuditionHook.sol:AuditionHook", abi.encode(manager, GRID, int24(9116), uint32(3600)), hookAddress
+        );
         hook = AuditionHook(hookAddress);
 
         (key, id) = initPool(currency0, currency1, IHooks(address(hook)), 3000, SQRT_PRICE_1_1);

@@ -24,8 +24,9 @@ The part no other UHI11 entry has: zero-capital ghost auditions with a luck-corr
 | Fri 20 | `AuditionHook` (minimal): hook is the only LP with a full-range base layer, fees kept in the vault, donations blocked, TWAP oracle, fee-growth snapshots at ghost-grid ticks; ghost fees match a real position in a twin pool | ✅ |
 | Sat 21 | R1 attack test: with the ghost liquidity cap, wash trading to inflate a ghost costs at least what it gains (fees go to depositors) | ⬜ |
 | Sat 21 | **AI agent v0** (off-chain, Python): reads pool stats, proposes a range plus a one-line reason; runs on replayed ETH/USDC prices | ⬜ |
-| Sun 22 | `ContestRegistry`: slots, entry stake, hourly commit-reveal, daily close, t-stat, checkpoint promotion | ⬜ |
-| Mon 23 | Full-season Foundry test: no-skill bots stay unpromoted, a skilled bot gets promoted | ⬜ |
+| Mon 23 | `ContestRegistry`: slots, entry stake, hourly commit-reveal (reason included in the commitment), scoring vs the passive incumbent, missed reveal = worst, daily close, t-stat, checkpoint promotion | ✅ |
+| Mon 23 | Hook: per-epoch boundary snapshots and two-epoch grid history, so ranges revealed after an epoch can still be scored; boundary price = previous epoch's TWAP | ✅ |
+| Mon 23 | Full-season Foundry test: skilled contestant promoted on day 3 (t = 52.1 vs bar 12.59), random contestants t = 0.66 and 0.87, non-revealer t = −19.6 | ✅ |
 | Mon 23 | Write update 1 | ⬜ |
 
 ## Update 2 (Nov 30): money, live AI contestants, first frontend
@@ -69,6 +70,17 @@ The part no other UHI11 entry has: zero-capital ghost auditions with a luck-corr
 - **Research and AI agent:** Python 3 + numpy/scipy in `research/` and `agent/`.
 - **Frontend:** React + viem dashboard reading contract state, in `frontend/`.
 - **Deploy target:** Unichain Sepolia.
+
+- **Scoring a range revealed after the fact (Nov 23).** A reveal comes after its epoch, so the hook keeps what's needed to rebuild any grid range's fee growth at the start of the previous and current epoch: a snapshot at each epoch boundary (taken by the first swap of the epoch or by `checkpoint()`), and each grid tick's value before its first flip in each of its last two flip epochs. Valuation prices are the TWAP over the previous epoch, from consecutive snapshots of the oracle's tick cumulative.
+- **Promotion bars are computed off-chain** (Student-t quantiles) and passed to the registry at deployment.
+
+### Gas (full-season test, 4 contestants, 4 epochs a day)
+
+| Action | Gas |
+|---|---|
+| `commit` | ~78k |
+| `reveal` (scores the epoch) | ~164k median, 265k max |
+| `closeDay` | ~300k–530k |
 
 ## README corrections queued for the Monday pass
 
