@@ -26,7 +26,7 @@ import {GhostMath} from "./libraries/GhostMath.sol";
 /// boundary's TWAP price plus the exact fees that liquidity would have earned. Uninvested capital is held in
 /// token1. The incumbent is the passive full-range position, scored the same way.
 ///
-/// R1 defence: ghost liquidity is capped at `LIQUIDITY_CAP_WAD` (rho) times the lowest vault liquidity at any
+/// R1 defence: ghost liquidity is capped at `LIQUIDITY_CAP_WAD` (rho) times the lowest active pool liquidity at any
 /// moment of the epoch. Wash trading pays fees on the vault's liquidity at the time, which is never below that
 /// minimum, so inflating a ghost's fees costs at least 1/rho times the gain, paid to the vault. Using the epoch
 /// minimum means a deposit just before a reveal, or a withdrawal just before wash trading, can't loosen the bound.
@@ -303,7 +303,7 @@ contract ContestRegistry {
         uint160 sqrtB = TickMath.getSqrtPriceAtTick(tickUpper);
 
         uint128 liquidity = GhostMath.liquidityFor(CAPITAL, sqrtStart, sqrtA, sqrtB);
-        uint256 cap = Math.mulDiv(hook.epochSnapshot(epoch).minBaseLiquidity, LIQUIDITY_CAP_WAD, WAD);
+        uint256 cap = Math.mulDiv(hook.epochSnapshot(epoch).minActiveLiquidity, LIQUIDITY_CAP_WAD, WAD);
         if (liquidity > cap) liquidity = uint128(cap);
         uint256 idle = CAPITAL - GhostMath.valueOf(liquidity, sqrtStart, sqrtA, sqrtB);
 

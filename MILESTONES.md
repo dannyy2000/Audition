@@ -34,7 +34,9 @@ The part no other UHI11 entry has: zero-capital ghost auditions with a luck-corr
 
 | Work | Status |
 |---|---|
-| `AuditionVault`: depositor shares, deposits/withdrawals at settlement boundaries, high-water mark | ⬜ |
+| Architecture split (Thu 26): the hook was 23.5 KB of the 24 KB limit, so money moved to `AuditionVault`. The hook (now `BaseHook`, 15.7 KB) only lets the vault provide liquidity, snapshots the epoch before any liquidity change, and tracks the epoch's lowest **active** liquidity after every swap and withdrawal (the R1 cap, now correct once the manager's range moves liquidity in and out of range) | ✅ |
+| `AuditionVault` (15.6 KB): shares, full-range base layer + manager range + idle, in-kind pro-rata deposits and withdrawals (fees collected first, no price input), swapless rebalance with guardrails (contains TWAP, min width, tick spacing, max per day) and migration guard (\|spot − TWAP\| ≤ δ). 12 tests incl. fuzzed "never charged more than you offered" (10,000 runs; it found a rounding overcharge on large deposits, now fixed), late-depositor fee capture, deposit sandwich, swapless rebalance | ✅ |
+| High-water mark and fee ledger (with settlement) | ⬜ |
 | `Settlement`: live vault vs passive full-range benchmark at TWAP | ⬜ |
 | `BondManager`: bond sized from audition σ, floor, tolerance band, slash to depositors, release delay | ⬜ |
 | Migration: guard on `\|spot − TWAP\|`, swapless rebalance into the new manager's range | ⬜ |

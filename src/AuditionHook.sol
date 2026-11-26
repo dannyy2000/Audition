@@ -7,55 +7,43 @@ import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {PoolId} from "@uniswap/v4-core/src/types/PoolId.sol";
 import {BalanceDelta} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
 import {BeforeSwapDelta} from "@uniswap/v4-core/src/types/BeforeSwapDelta.sol";
-import {Currency} from "@uniswap/v4-core/src/types/Currency.sol";
+import {BalanceDeltaLibrary} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
 import {ModifyLiquidityParams, SwapParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
 import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
-import {SqrtPriceMath} from "@uniswap/v4-core/src/libraries/SqrtPriceMath.sol";
 import {FullMath} from "@uniswap/v4-core/src/libraries/FullMath.sol";
-import {Position} from "@uniswap/v4-core/src/libraries/Position.sol";
-import {LiquidityAmounts} from "@uniswap/v4-periphery/src/libraries/LiquidityAmounts.sol";
-import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
-import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {BaseHook} from "@openzeppelin/uniswap-hooks/base/BaseHook.sol";
-import {BaseCustomAccounting} from "@openzeppelin/uniswap-hooks/base/BaseCustomAccounting.sol";
 import {Oracle} from "@openzeppelin/uniswap-hooks/oracles/panoptic/libraries/Oracle.sol";
 import {BeforeSwapDeltaLibrary} from "@uniswap/v4-core/src/types/BeforeSwapDelta.sol";
-import {CurrencySettler} from "@openzeppelin/uniswap-hooks/utils/CurrencySettler.sol";
 import {GhostMath} from "./libraries/GhostMath.sol";
 
 /// @title AuditionHook
-/// @notice Owns all liquidity in one Uniswap v4 pool, keeps a TWAP oracle, and records the fee-growth snapshots
-/// that ghost positions are scored from.
+/// @notice The pool side of Audition: guards who may provide liquidity, keeps a TWAP oracle, and records the
+/// fee-growth snapshots that ghost positions are scored from. The money (shares, positions, settlement) lives in
+/// `AuditionVault`, the only address allowed to provide liquidity.
 ///
-/// What this version does (Update 1 scope):
-/// - The hook is the only LP. Outside `modifyLiquidity` reverts (`BaseCustomAccounting`), so JIT is impossible.
-/// - Deposits go into one hook-owned full-range "base layer", so every price move pays fees.
-/// - Fees stay in the hook (the vault) instead of going to whoever touched the position.
+/// - Only the vault may add or remove liquidity, so JIT liquidity is impossible.
 /// - Donations revert: they would move the fee meter without any price movement.
-/// - A TWAP oracle records one observation per block in `beforeSwap`. It uses the Panoptic-derived `Oracle`
-///   library shipped in OpenZeppelin uniswap-hooks; the wiring follows OZ's `BaseOracleHook`, which can't be
-///   inherited alongside `BaseCustomAccounting` (both declare `error PoolNotInitialized()`).
+/// - A TWAP oracle records one observation per block in `beforeSwap`, using the Panoptic-derived `Oracle`
+///   library shipped in OpenZeppelin uniswap-hooks (wired the way OZ's `BaseOracleHook` does it).
 /// - Ghost grid: whenever the price crosses a tick on a coarse grid, the hook snapshots fee growth on the far
 ///   side of that tick, exactly as v4 does for its own initialized ticks. Any grid-aligned ghost range can then
 ///   read its fee growth inside, and GhostMath turns that into fees.
-///
-/// Vault share accounting here is pro-rata to base-layer liquidity; full NAV accounting (idle fees, manager
-/// ranges, high-water mark) comes with `AuditionVault` in Update 2.
-contract AuditionHook is BaseCustomAccounting, ERC20 {
+/// - Epoch snapshots at every boundary, plus the lowest active liquidity during each epoch (the R1 cap).
+contract AuditionHook is BaseHook {
     using StateLibrary for IPoolManager;
-    using SafeERC20 for IERC20;
-    using CurrencySettler for Currency;
     using Oracle for Oracle.Observation[65535];
 
     error DonationsDisabled();
     error NativeCurrencyUnsupported();
     error InvalidGridSpacing();
     error OffGrid();
-    error ZeroLiquidity();
-    error FirstDepositTooSmall();
     error SnapshotMissing(uint256 epoch);
+    error PoolNotInitialized();
+    error AlreadyInitialized();
+    error LiquidityOnlyViaVault();
+    error NotOwner();
+    error VaultAlreadySet();
     error HistoryExpired(uint256 epoch);
 
     /// @notice Ghost ranges must start and end on multiples of this many ticks.
@@ -74,7 +62,7 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
         int56 tickCumulative; // oracle tick cumulative at the boundary time
         int24 tick;
         bool recorded;
-        uint128 minBaseLiquidity; // lowest vault liquidity at any moment of the epoch (caps ghost liquidity, R1)
+        uint128 minActiveLiquidity; // lowest in-range pool liquidity at any moment of the epoch (R1 cap)
     }
 
     mapping(uint256 epoch => EpochSnapshot) internal _epochSnapshots;
@@ -93,12 +81,11 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
 
     mapping(int24 tick => GridHistory) internal _gridHistory;
 
-    /// @notice Salt of the hook's full-range base position.
-    bytes32 public constant BASE_SALT = bytes32(0);
+    /// @notice The only address allowed to provide liquidity. Set once by `owner` after deployment.
+    address public vault;
+    address public immutable owner;
 
-    /// @notice Shares locked forever on the first deposit, so the share price can't be inflated.
-    uint256 public constant DEAD_SHARES = 1000;
-    address private constant DEAD = 0x000000000000000000000000000000000000dEaD;
+    PoolKey internal _poolKey;
 
     /// @notice Fee growth on the far side of each grid tick (same meaning as v4's `feeGrowthOutside`).
     /// @dev All grid ticks start at zero: at pool creation fee growth is zero, so that matches v4's rule for
@@ -133,16 +120,29 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
     event IncreaseObservationCardinalityNext(uint16 previous, uint16 next);
 
     event EpochCheckpointed(uint256 indexed epoch, int24 tick, int56 tickCumulative);
+    event VaultSet(address vault);
 
-    constructor(IPoolManager _poolManager, int24 gridSpacing, int24 maxAbsTickDelta, uint32 epochLength)
+    /// @param _owner Sets the vault once. Passed explicitly because a CREATE2 factory deploys the hook.
+    constructor(IPoolManager _poolManager, int24 gridSpacing, int24 maxAbsTickDelta, uint32 epochLength, address _owner)
         BaseHook(_poolManager)
-        ERC20("Audition Vault Share", "AUDV")
     {
         if (gridSpacing <= 0) revert InvalidGridSpacing();
         GRID_SPACING = gridSpacing;
         MAX_ABS_TICK_DELTA = maxAbsTickDelta;
         EPOCH_LENGTH = epochLength;
         GENESIS = uint64(block.timestamp);
+        owner = _owner;
+    }
+
+    function setVault(address _vault) external {
+        if (msg.sender != owner) revert NotOwner();
+        if (vault != address(0)) revert VaultAlreadySet();
+        vault = _vault;
+        emit VaultSet(_vault);
+    }
+
+    function poolKey() public view returns (PoolKey memory) {
+        return _poolKey;
     }
 
     // ---------------------------------------------------------------
@@ -153,10 +153,10 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
         return Hooks.Permissions({
             beforeInitialize: true, // bind to one pool, check grid and currencies
             afterInitialize: true, // start the oracle
-            beforeAddLiquidity: true, // revert: liquidity only via the hook
+            beforeAddLiquidity: true, // only the vault; snapshot first
             afterAddLiquidity: false,
-            beforeRemoveLiquidity: true, // revert: liquidity only via the hook
-            afterRemoveLiquidity: false,
+            beforeRemoveLiquidity: true, // only the vault; snapshot first
+            afterRemoveLiquidity: true, // track the epoch's lowest active liquidity
             beforeSwap: true, // oracle observation + remember the starting state
             afterSwap: true, // record ghost-grid crossings
             beforeDonate: true, // revert: donations would fake fee growth
@@ -172,14 +172,46 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
     // Pool lifecycle hooks
     // ---------------------------------------------------------------
 
-    function _beforeInitialize(address sender, PoolKey calldata key, uint160 sqrtPriceX96)
+    function _beforeInitialize(address, PoolKey calldata key, uint160) internal override returns (bytes4) {
+        if (address(_poolKey.hooks) != address(0)) revert AlreadyInitialized();
+        if (key.currency0.isAddressZero()) revert NativeCurrencyUnsupported();
+        if (GRID_SPACING % key.tickSpacing != 0) revert InvalidGridSpacing();
+        _poolKey = key;
+        return this.beforeInitialize.selector;
+    }
+
+    /// @dev Only the vault may provide liquidity. A liquidity change alters pool state without a swap, so the
+    /// epoch's boundary snapshot is taken first.
+    function _beforeAddLiquidity(address sender, PoolKey calldata, ModifyLiquidityParams calldata, bytes calldata)
         internal
         override
         returns (bytes4)
     {
-        if (key.currency0.isAddressZero()) revert NativeCurrencyUnsupported();
-        if (GRID_SPACING % key.tickSpacing != 0) revert InvalidGridSpacing();
-        return super._beforeInitialize(sender, key, sqrtPriceX96);
+        if (sender != vault) revert LiquidityOnlyViaVault();
+        _checkpointNow();
+        return this.beforeAddLiquidity.selector;
+    }
+
+    function _beforeRemoveLiquidity(address sender, PoolKey calldata, ModifyLiquidityParams calldata, bytes calldata)
+        internal
+        override
+        returns (bytes4)
+    {
+        if (sender != vault) revert LiquidityOnlyViaVault();
+        _checkpointNow();
+        return this.beforeRemoveLiquidity.selector;
+    }
+
+    function _afterRemoveLiquidity(
+        address,
+        PoolKey calldata,
+        ModifyLiquidityParams calldata,
+        BalanceDelta,
+        BalanceDelta,
+        bytes calldata
+    ) internal override returns (bytes4, BalanceDelta) {
+        _trackMinLiquidity();
+        return (this.afterRemoveLiquidity.selector, BalanceDeltaLibrary.ZERO_DELTA);
     }
 
     /// @dev Start the oracle with one observation at the initial tick.
@@ -227,6 +259,7 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
         if (_floorToGrid(tickBefore) != _floorToGrid(tickAfter)) {
             _crossGrid(key.toId(), tickBefore, tickAfter, sqrtAfter);
         }
+        _trackMinLiquidity(); // the price may have left the vault's concentrated range
         return (this.afterSwap.selector, 0);
     }
 
@@ -365,7 +398,8 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
         );
         // The tick has not changed since the boundary, so step the cumulative back to the boundary time.
         int56 cumulative = cumulativeNow - int56(tick) * int56(uint56(block.timestamp - epochStart(epoch)));
-        _epochSnapshots[epoch] = EpochSnapshot(growth0, growth1, cumulative, tick, true, baseLiquidity());
+        _epochSnapshots[epoch] =
+            EpochSnapshot(growth0, growth1, cumulative, tick, true, poolManager.getLiquidity(_poolKey.toId()));
         emit EpochCheckpointed(epoch, tick, cumulative);
     }
 
@@ -464,122 +498,15 @@ contract AuditionHook is BaseCustomAccounting, ERC20 {
     }
 
     // ---------------------------------------------------------------
-    // Vault liquidity (base layer)
+    // R1: lowest active liquidity in the epoch
     // ---------------------------------------------------------------
 
-    /// @notice Deposit into the base layer. Records the epoch snapshot first (a deposit changes pool state
-    /// without a swap), then tracks the epoch's lowest vault liquidity.
-    function addLiquidity(AddLiquidityParams calldata params) public payable override returns (BalanceDelta delta) {
-        _checkpointNow();
-        delta = super.addLiquidity(params);
-        _trackMinLiquidity();
-    }
-
-    /// @notice Withdraw from the base layer. A withdrawal lowers the epoch's minimum vault liquidity, and with
-    /// it the cap on ghost liquidity, so withdrawing before wash trading can't loosen the R1 bound.
-    function removeLiquidity(RemoveLiquidityParams calldata params) public override returns (BalanceDelta delta) {
-        _checkpointNow();
-        delta = super.removeLiquidity(params);
-        _trackMinLiquidity();
-    }
-
+    /// @dev Called after every swap and every liquidity removal: the only events that can lower the liquidity at
+    /// the current price. Wash trades pay fees on the liquidity present at the time, which is never below this.
     function _trackMinLiquidity() private {
         EpochSnapshot storage s = _epochSnapshots[currentEpoch()];
-        uint128 liquidity = baseLiquidity();
-        if (liquidity < s.minBaseLiquidity) s.minBaseLiquidity = liquidity;
-    }
-
-    /// @notice Liquidity in the hook's full-range base position.
-    function baseLiquidity() public view returns (uint128) {
-        (int24 lower, int24 upper) = _fullRange();
-        bytes32 positionId =
-            Position.calculatePositionKey(address(this), lower, upper, keccak256(abi.encode(address(this), BASE_SALT)));
-        return poolManager.getPositionLiquidity(poolKey().toId(), positionId);
-    }
-
-    /// @dev Deposits always go full range; `tickLower`, `tickUpper` and `userInputSalt` are ignored.
-    /// The exact token amounts (rounded up, as v4 charges them) are pulled into the hook here, and the hook then
-    /// pays the pool from its own balance, so the position is owned by the hook rather than the depositor.
-    function _getAddLiquidity(uint160 sqrtPriceX96, AddLiquidityParams memory params)
-        internal
-        override
-        returns (bytes memory, uint256 shares)
-    {
-        (int24 lower, int24 upper) = _fullRange();
-        uint160 sqrtLower = TickMath.getSqrtPriceAtTick(lower);
-        uint160 sqrtUpper = TickMath.getSqrtPriceAtTick(upper);
-        uint128 liquidity = LiquidityAmounts.getLiquidityForAmounts(
-            sqrtPriceX96, sqrtLower, sqrtUpper, params.amount0Desired, params.amount1Desired
-        );
-        if (liquidity == 0) revert ZeroLiquidity();
-
-        uint256 amount0 = SqrtPriceMath.getAmount0Delta(sqrtPriceX96, sqrtUpper, liquidity, true);
-        uint256 amount1 = SqrtPriceMath.getAmount1Delta(sqrtLower, sqrtPriceX96, liquidity, true);
-        PoolKey memory key = poolKey();
-        IERC20(Currency.unwrap(key.currency0)).safeTransferFrom(msg.sender, address(this), amount0);
-        IERC20(Currency.unwrap(key.currency1)).safeTransferFrom(msg.sender, address(this), amount1);
-
-        uint256 supply = totalSupply();
-        shares = supply == 0 ? liquidity : FullMath.mulDiv(liquidity, supply, baseLiquidity());
-        return (abi.encode(ModifyLiquidityParams(lower, upper, int256(uint256(liquidity)), BASE_SALT)), shares);
-    }
-
-    /// @dev `params.liquidity` is the number of shares to burn.
-    function _getRemoveLiquidity(RemoveLiquidityParams memory params)
-        internal
-        view
-        override
-        returns (bytes memory, uint256 shares)
-    {
-        (int24 lower, int24 upper) = _fullRange();
-        shares = params.liquidity;
-        uint256 liquidity = FullMath.mulDiv(shares, baseLiquidity(), totalSupply());
-        return (abi.encode(ModifyLiquidityParams(lower, upper, -int256(liquidity), BASE_SALT)), shares);
-    }
-
-    function _mint(AddLiquidityParams memory, BalanceDelta, BalanceDelta, uint256 shares) internal override {
-        if (totalSupply() == 0) {
-            if (shares <= DEAD_SHARES) revert FirstDepositTooSmall();
-            _mint(DEAD, DEAD_SHARES);
-            shares -= DEAD_SHARES;
-        }
-        _mint(msg.sender, shares);
-    }
-
-    /// @dev The pool paid the principal to the hook; forward it to the withdrawer. Fees stay in the vault.
-    function _burn(RemoveLiquidityParams memory, BalanceDelta callerDelta, BalanceDelta feesAccrued, uint256 shares)
-        internal
-        override
-    {
-        _burn(msg.sender, shares);
-        BalanceDelta principal = callerDelta - feesAccrued;
-        PoolKey memory key = poolKey();
-        key.currency0.transfer(msg.sender, uint256(int256(principal.amount0())));
-        key.currency1.transfer(msg.sender, uint256(int256(principal.amount1())));
-    }
-
-    /// @dev The hook, not the caller, owns and pays for every position.
-    function _modifyLiquidity(bytes memory params)
-        internal
-        override
-        returns (BalanceDelta callerDelta, BalanceDelta feesAccrued)
-    {
-        (callerDelta, feesAccrued) = abi.decode(
-            poolManager.unlock(abi.encode(CallbackData(address(this), abi.decode(params, (ModifyLiquidityParams))))),
-            (BalanceDelta, BalanceDelta)
-        );
-    }
-
-    /// @dev Keep accrued fees in the vault instead of sending them to whoever touched the position.
-    function _handleAccruedFees(CallbackData memory, BalanceDelta, BalanceDelta feesAccrued) internal override {
-        PoolKey memory key = poolKey();
-        key.currency0.take(poolManager, address(this), uint256(int256(feesAccrued.amount0())), false);
-        key.currency1.take(poolManager, address(this), uint256(int256(feesAccrued.amount1())), false);
-    }
-
-    function _fullRange() internal view returns (int24, int24) {
-        int24 spacing = poolKey().tickSpacing;
-        return (TickMath.minUsableTick(spacing), TickMath.maxUsableTick(spacing));
+        uint128 liquidity = poolManager.getLiquidity(_poolKey.toId());
+        if (liquidity < s.minActiveLiquidity) s.minActiveLiquidity = liquidity;
     }
 
     // ---------------------------------------------------------------

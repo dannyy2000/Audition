@@ -1,24 +1,18 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {Test, console2} from "forge-std/Test.sol";
-import {Deployers} from "@uniswap/v4-core/test/utils/Deployers.sol";
-import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
-import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
+import {console2} from "forge-std/Test.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
-import {Currency} from "@uniswap/v4-core/src/types/Currency.sol";
 import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {SwapParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
-import {MockERC20} from "solmate/src/test/utils/mocks/MockERC20.sol";
-import {BaseCustomAccounting} from "@openzeppelin/uniswap-hooks/base/BaseCustomAccounting.sol";
-import {AuditionHook} from "../src/AuditionHook.sol";
 import {ContestRegistry} from "../src/ContestRegistry.sol";
+import {AuditionSetup} from "./utils/AuditionSetup.sol";
 
 /// @notice A full audition season on-chain: hourly commit-reveal, scoring against the passive incumbent, daily
 /// closes and checkpoint promotion.
-contract ContestRegistryTest is Test, Deployers {
+contract ContestRegistryTest is AuditionSetup {
     using StateLibrary for *;
 
     uint32 constant EPOCH = 3600;
@@ -26,7 +20,6 @@ contract ContestRegistryTest is Test, Deployers {
     uint256 constant EPOCHS_PER_DAY = 4;
     uint256 constant STAKE = 0.01 ether;
 
-    AuditionHook hook;
     ContestRegistry registry;
 
     address skilled = makeAddr("skilled");
@@ -44,24 +37,7 @@ contract ContestRegistryTest is Test, Deployers {
     mapping(address => mapping(uint256 => Pick)) picks;
 
     function setUp() public {
-        deployFreshManagerAndRouters();
-        deployMintAndApprove2Currencies();
-
-        uint160 flags = uint160(
-            Hooks.BEFORE_INITIALIZE_FLAG | Hooks.AFTER_INITIALIZE_FLAG | Hooks.BEFORE_ADD_LIQUIDITY_FLAG
-                | Hooks.BEFORE_REMOVE_LIQUIDITY_FLAG | Hooks.BEFORE_SWAP_FLAG | Hooks.AFTER_SWAP_FLAG
-                | Hooks.BEFORE_DONATE_FLAG
-        );
-        address hookAddress = address(flags ^ (uint160(0x4444) << 144));
-        deployCodeTo("src/AuditionHook.sol:AuditionHook", abi.encode(manager, GRID, int24(9116), EPOCH), hookAddress);
-        hook = AuditionHook(hookAddress);
-        (key,) = initPool(currency0, currency1, IHooks(address(hook)), 3000, SQRT_PRICE_1_1);
-
-        MockERC20(Currency.unwrap(currency0)).approve(address(hook), type(uint256).max);
-        MockERC20(Currency.unwrap(currency1)).approve(address(hook), type(uint256).max);
-        hook.addLiquidity(
-            BaseCustomAccounting.AddLiquidityParams(1000e18, 1000e18, 0, 0, type(uint256).max, 0, 0, bytes32(0))
-        );
+        _deployAudition(GRID, EPOCH, 1000e18, 1000e18);
 
         registry = new ContestRegistry(hook, _config());
         players = [skilled, random1, random2, lazy];

@@ -68,8 +68,8 @@ It turns *"trust my backtest"* into ***"prove it live, then put money behind it.
 
 | Contract | Responsibility |
 |---|---|
-| `AuditionHook` | Built on OpenZeppelin `BaseCustomAccounting` plus the Panoptic-derived `Oracle` library from OpenZeppelin uniswap-hooks (`BaseOracleHook` itself can't be inherited alongside `BaseCustomAccounting`: both declare `error PoolNotInitialized()`). Owns the vault's real liquidity position, records a TWAP oracle, snapshots fee growth for ghost scoring, enforces manager guardrails and the migration guard. |
-| `AuditionVault` | Depositor shares, a deposit and withdrawal queue processed at settlement, high-water mark, fee ledger |
+| `AuditionHook` | The pool side, built on OpenZeppelin `BaseHook` plus the Panoptic-derived `Oracle` library from OpenZeppelin uniswap-hooks. Only the vault may provide liquidity (no JIT), donations are blocked, and it records a TWAP oracle, fee-growth snapshots for ghost scoring, and each epoch's lowest active liquidity (the R1 cap). |
+| `AuditionVault` | Depositors' money: shares, a full-range base layer plus the manager's range, in-kind pro-rata deposits and withdrawals (no price input), and swapless rebalancing inside the manager guardrails and migration guard. Settlement, high-water mark and fee ledger next. |
 | `ContestRegistry` | Seasons, entry stakes, commit-reveal of ghost ranges, daily paired scores, checkpoint tests, promotion |
 | `BondManager` | Bond sizing, floor, capacity, tolerance band, slashing to depositors, release delay |
 | `Settlement` | Library computing period performance against the benchmark |
@@ -289,7 +289,7 @@ Already cloned without `--recursive`? Run `git submodule update --init --recursi
 
 ## 12. Credits
 
-- [OpenZeppelin Uniswap Hooks](https://github.com/OpenZeppelin/uniswap-hooks) v1.2.1: `BaseHook`, `BaseCustomAccounting`, and the Panoptic-derived `Oracle` library (wired the way `BaseOracleHook` does it)
+- [OpenZeppelin Uniswap Hooks](https://github.com/OpenZeppelin/uniswap-hooks) v1.2.1: `BaseHook` and the Panoptic-derived `Oracle` library (wired the way `BaseOracleHook` does it); `CurrencySettler`
 - [Uniswap v4-core](https://github.com/Uniswap/v4-core) and [v4-periphery](https://github.com/Uniswap/v4-periphery)
 - [Foundry / forge-std](https://github.com/foundry-rs/forge-std)
 - [Numerai](https://numer.ai): the idea of staking on predictions scored on future data

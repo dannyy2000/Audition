@@ -1,32 +1,26 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {Test} from "forge-std/Test.sol";
-import {Deployers} from "@uniswap/v4-core/test/utils/Deployers.sol";
 import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
-import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {PoolId} from "@uniswap/v4-core/src/types/PoolId.sol";
-import {Currency} from "@uniswap/v4-core/src/types/Currency.sol";
 import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {ModifyLiquidityParams, SwapParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
-import {MockERC20} from "solmate/src/test/utils/mocks/MockERC20.sol";
-import {BaseCustomAccounting} from "@openzeppelin/uniswap-hooks/base/BaseCustomAccounting.sol";
 import {AuditionHook} from "../src/AuditionHook.sol";
 import {GhostMath} from "../src/libraries/GhostMath.sol";
+import {AuditionSetup} from "./utils/AuditionSetup.sol";
 
-/// @notice AuditionHook: hook-only liquidity, fees kept in the vault, no donations, TWAP, and ghost fees.
+/// @notice AuditionHook: vault-only liquidity, no donations, TWAP, epoch snapshots, and ghost fees.
 /// Ghost fees are checked against a "twin": a plain v4 pool (no hook) that holds a real position in the
 /// ghost's range and sees the exact same price moves.
-contract AuditionHookTest is Test, Deployers {
+contract AuditionHookTest is AuditionSetup {
     using StateLibrary for *;
 
     int24 constant GRID = 600;
     int24 constant FULL_LOWER = -887220;
     int24 constant FULL_UPPER = 887220;
-    uint256 constant DEADLINE = type(uint256).max;
 
     // Ghost range used in the fee tests, on the grid.
     int24 constant GHOST_LOWER = -600;
@@ -34,38 +28,16 @@ contract AuditionHookTest is Test, Deployers {
     uint128 constant GHOST_LIQUIDITY = 5e18;
     bytes32 constant TWIN_SALT = bytes32(uint256(1));
 
-    AuditionHook hook;
-    PoolId id;
     PoolKey twin;
     PoolId twinId;
 
-    address alice = makeAddr("alice");
-
     function setUp() public {
-        deployFreshManagerAndRouters();
-        deployMintAndApprove2Currencies();
-
-        uint160 flags = uint160(
-            Hooks.BEFORE_INITIALIZE_FLAG | Hooks.AFTER_INITIALIZE_FLAG | Hooks.BEFORE_ADD_LIQUIDITY_FLAG
-                | Hooks.BEFORE_REMOVE_LIQUIDITY_FLAG | Hooks.BEFORE_SWAP_FLAG | Hooks.AFTER_SWAP_FLAG
-                | Hooks.BEFORE_DONATE_FLAG
-        );
-        address hookAddress = address(flags ^ (uint160(0x4444) << 144));
-        deployCodeTo(
-            "src/AuditionHook.sol:AuditionHook", abi.encode(manager, GRID, int24(9116), uint32(3600)), hookAddress
-        );
-        hook = AuditionHook(hookAddress);
-
-        (key, id) = initPool(currency0, currency1, IHooks(address(hook)), 3000, SQRT_PRICE_1_1);
+        _deployAudition(GRID, 3600, 100e18, 100e18);
         hook.increaseObservationCardinalityNext(100);
-
-        MockERC20(Currency.unwrap(currency0)).approve(address(hook), type(uint256).max);
-        MockERC20(Currency.unwrap(currency1)).approve(address(hook), type(uint256).max);
-        _deposit(address(this), 100e18, 100e18);
 
         // Twin: same tokens and fee, no hook, same base liquidity, plus a real position in the ghost range.
         (twin, twinId) = initPool(currency0, currency1, IHooks(address(0)), 3000, SQRT_PRICE_1_1);
-        _addTwinLiquidity(FULL_LOWER, FULL_UPPER, hook.baseLiquidity(), 0);
+        _addTwinLiquidity(FULL_LOWER, FULL_UPPER, vault.baseLiquidity(), 0);
         _addTwinLiquidity(GHOST_LOWER, GHOST_UPPER, GHOST_LIQUIDITY, TWIN_SALT);
     }
 
@@ -75,9 +47,11 @@ contract AuditionHookTest is Test, Deployers {
 
     function test_boundToPool() public view {
         assertEq(address(hook.poolKey().hooks), address(hook));
-        assertGt(hook.baseLiquidity(), 0);
+        assertEq(hook.vault(), address(vault));
+        assertGt(vault.baseLiquidity(), 0);
     }
 
+    /// Anyone but the vault is refused, so nobody can drop liquidity in for one block (JIT).
     function test_outsideLiquidityReverts() public {
         vm.expectRevert();
         modifyLiquidityRouter.modifyLiquidity(key, LIQUIDITY_PARAMS, ZERO_BYTES);
@@ -88,45 +62,39 @@ contract AuditionHookTest is Test, Deployers {
         donateRouter.donate(key, 1e18, 1e18, ZERO_BYTES);
     }
 
-    // ---------------------------------------------------------------
-    // Vault base layer
-    // ---------------------------------------------------------------
-
-    function test_firstDepositLocksDeadShares() public view {
-        assertEq(hook.balanceOf(0x000000000000000000000000000000000000dEaD), hook.DEAD_SHARES());
-        assertEq(hook.totalSupply(), hook.baseLiquidity());
+    function test_vaultCanOnlyBeSetOnceByOwner() public {
+        vm.expectRevert(AuditionHook.VaultAlreadySet.selector);
+        hook.setVault(address(0xBEEF));
+        vm.prank(address(0xBAD));
+        vm.expectRevert(AuditionHook.NotOwner.selector);
+        hook.setVault(address(0xBEEF));
     }
 
-    function test_depositThenWithdrawReturnsPrincipal() public {
-        deal(Currency.unwrap(currency0), alice, 10e18);
-        deal(Currency.unwrap(currency1), alice, 10e18);
-        vm.startPrank(alice);
-        MockERC20(Currency.unwrap(currency0)).approve(address(hook), type(uint256).max);
-        MockERC20(Currency.unwrap(currency1)).approve(address(hook), type(uint256).max);
-        hook.addLiquidity(_addParams(10e18, 10e18));
-        uint256 shares = hook.balanceOf(alice);
-        hook.removeLiquidity(_removeParams(shares));
-        vm.stopPrank();
-
-        assertEq(hook.balanceOf(alice), 0);
-        // Rounding favours the vault by at most a few wei.
-        assertApproxEqAbs(currency0.balanceOf(alice), 10e18, 3);
-        assertApproxEqAbs(currency1.balanceOf(alice), 10e18, 3);
-        assertLe(currency0.balanceOf(alice), 10e18);
-        assertLe(currency1.balanceOf(alice), 10e18);
+    /// A deposit changes pool state without a swap, so it records the epoch snapshot first, at the pre-deposit
+    /// liquidity.
+    function test_liquidityChangeCheckpointsFirst() public {
+        vm.warp(hook.epochStart(hook.currentEpoch() + 1) + 5);
+        uint128 before = manager.getLiquidity(id);
+        address alice = makeAddr("alice");
+        _fund(alice, 50e18);
+        vm.prank(alice);
+        vault.deposit(50e18, 50e18, 0);
+        AuditionHook.EpochSnapshot memory s = hook.epochSnapshot(hook.currentEpoch());
+        assertEq(s.minActiveLiquidity, before);
+        assertGt(manager.getLiquidity(id), before);
     }
 
-    function test_feesStayInVault() public {
-        _swapBoth(TickMath.getSqrtPriceAtTick(900));
-        _swapBoth(TickMath.getSqrtPriceAtTick(-300));
-        assertEq(currency0.balanceOf(address(hook)), 0);
-
-        // Touching the base position (any deposit) collects its fees: they must land in the hook.
-        uint256 before0 = currency0.balanceOfSelf();
-        _deposit(address(this), 1e18, 1e18);
-        assertGt(currency0.balanceOf(address(hook)), 0);
-        assertGt(currency1.balanceOf(address(hook)), 0);
-        assertLe(before0 - currency0.balanceOfSelf(), 1e18); // depositor paid principal, received no fees
+    /// The epoch's lowest active liquidity drops with a withdrawal and stays at that low after re-depositing.
+    function test_minActiveLiquidityTracksWithdrawals() public {
+        vm.warp(hook.epochStart(hook.currentEpoch() + 1) + 5);
+        hook.checkpoint();
+        uint128 full = manager.getLiquidity(id);
+        vault.withdraw(vault.balanceOf(address(this)) / 2, 0, 0);
+        uint128 halved = manager.getLiquidity(id);
+        vault.deposit(100e18, 100e18, 0);
+        assertGt(manager.getLiquidity(id), halved);
+        assertEq(hook.epochSnapshot(hook.currentEpoch()).minActiveLiquidity, halved);
+        assertLt(halved, full);
     }
 
     // ---------------------------------------------------------------
@@ -240,23 +208,6 @@ contract AuditionHookTest is Test, Deployers {
             PoolSwapTest.TestSettings({takeClaims: false, settleUsingBurn: false}),
             ZERO_BYTES
         );
-    }
-
-    function _deposit(address from, uint256 amount0, uint256 amount1) internal {
-        vm.prank(from);
-        hook.addLiquidity(_addParams(amount0, amount1));
-    }
-
-    function _addParams(uint256 amount0, uint256 amount1)
-        internal
-        pure
-        returns (BaseCustomAccounting.AddLiquidityParams memory)
-    {
-        return BaseCustomAccounting.AddLiquidityParams(amount0, amount1, 0, 0, DEADLINE, 0, 0, bytes32(0));
-    }
-
-    function _removeParams(uint256 shares) internal pure returns (BaseCustomAccounting.RemoveLiquidityParams memory) {
-        return BaseCustomAccounting.RemoveLiquidityParams(shares, 0, 0, DEADLINE, 0, 0, bytes32(0));
     }
 
     function _addTwinLiquidity(int24 lower, int24 upper, uint128 liquidity, bytes32 salt) internal {

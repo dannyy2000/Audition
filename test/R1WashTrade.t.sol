@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.26;
 
-import {Test, console2} from "forge-std/Test.sol";
-import {Deployers} from "@uniswap/v4-core/test/utils/Deployers.sol";
-import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
-import {Hooks} from "@uniswap/v4-core/src/libraries/Hooks.sol";
+import {console2} from "forge-std/Test.sol";
 import {Currency} from "@uniswap/v4-core/src/types/Currency.sol";
 import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {SwapParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
 import {PoolSwapTest} from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 import {MockERC20} from "solmate/src/test/utils/mocks/MockERC20.sol";
-import {BaseCustomAccounting} from "@openzeppelin/uniswap-hooks/base/BaseCustomAccounting.sol";
-import {AuditionHook} from "../src/AuditionHook.sol";
 import {ContestRegistry} from "../src/ContestRegistry.sol";
 import {GhostMath} from "../src/libraries/GhostMath.sol";
+import {AuditionSetup} from "./utils/AuditionSetup.sol";
 
 /// @notice R1: can an attacker wash-trade inside a ghost's range to inflate its score more cheaply than it costs?
 ///
@@ -24,7 +20,7 @@ import {GhostMath} from "../src/libraries/GhostMath.sol";
 ///
 /// Theory: gain / cost = ghost liquidity / vault liquidity, so capping ghost liquidity at rho x vault liquidity
 /// bounds gain <= rho x cost.
-contract R1WashTradeTest is Test, Deployers {
+contract R1WashTradeTest is AuditionSetup {
     using StateLibrary for *;
 
     uint32 constant EPOCH = 3600;
@@ -34,7 +30,6 @@ contract R1WashTradeTest is Test, Deployers {
     uint256 constant CAPITAL = 10e18; // deliberately as large as the vault, to make the attack attractive
     uint256 constant ROUND_TRIPS = 20;
 
-    AuditionHook hook;
     ContestRegistry half; // rho = 0.5: the recommended setting
     ContestRegistry capped; // rho = 1: break-even
     ContestRegistry uncapped; // no effective cap
@@ -42,25 +37,8 @@ contract R1WashTradeTest is Test, Deployers {
     uint256 epoch;
 
     function setUp() public {
-        deployFreshManagerAndRouters();
-        deployMintAndApprove2Currencies();
-
-        uint160 flags = uint160(
-            Hooks.BEFORE_INITIALIZE_FLAG | Hooks.AFTER_INITIALIZE_FLAG | Hooks.BEFORE_ADD_LIQUIDITY_FLAG
-                | Hooks.BEFORE_REMOVE_LIQUIDITY_FLAG | Hooks.BEFORE_SWAP_FLAG | Hooks.AFTER_SWAP_FLAG
-                | Hooks.BEFORE_DONATE_FLAG
-        );
-        address hookAddress = address(flags ^ (uint160(0x4444) << 144));
-        deployCodeTo("src/AuditionHook.sol:AuditionHook", abi.encode(manager, GRID, int24(9116), EPOCH), hookAddress);
-        hook = AuditionHook(hookAddress);
-        (key,) = initPool(currency0, currency1, IHooks(address(hook)), 3000, SQRT_PRICE_1_1);
-
         // A small vault: 10 + 10 tokens in the full-range base layer.
-        MockERC20(Currency.unwrap(currency0)).approve(address(hook), type(uint256).max);
-        MockERC20(Currency.unwrap(currency1)).approve(address(hook), type(uint256).max);
-        hook.addLiquidity(
-            BaseCustomAccounting.AddLiquidityParams(10e18, 10e18, 0, 0, type(uint256).max, 0, 0, bytes32(0))
-        );
+        _deployAudition(GRID, EPOCH, 10e18, 10e18);
 
         half = new ContestRegistry(hook, _config(0.5e18));
         capped = new ContestRegistry(hook, _config(1e18));
@@ -104,7 +82,7 @@ contract R1WashTradeTest is Test, Deployers {
         uint128 ghostLiquidity = GhostMath.liquidityFor(
             CAPITAL, sqrtStart, TickMath.getSqrtPriceAtTick(GHOST_LOWER), TickMath.getSqrtPriceAtTick(GHOST_UPPER)
         );
-        uint256 expectedRatio = uint256(ghostLiquidity) * 1e18 / hook.baseLiquidity();
+        uint256 expectedRatio = uint256(ghostLiquidity) * 1e18 / vault.baseLiquidity();
         uint256 measuredRatio = gainUncapped * 1e18 / cost;
         console2.log("liquidity ratio (1e18):", expectedRatio);
         console2.log("gain / cost     (1e18):", measuredRatio);
@@ -138,13 +116,9 @@ contract R1WashTradeTest is Test, Deployers {
         int256 beforeHalf = half.epochReturnWad(epoch, GHOST_LOWER, GHOST_UPPER);
 
         // Whale deposit, 100x the vault, right before revealing.
-        vm.startPrank(attacker);
-        MockERC20(Currency.unwrap(currency0)).approve(address(hook), type(uint256).max);
-        MockERC20(Currency.unwrap(currency1)).approve(address(hook), type(uint256).max);
-        hook.addLiquidity(
-            BaseCustomAccounting.AddLiquidityParams(1000e18, 1000e18, 0, 0, type(uint256).max, 0, 0, bytes32(0))
-        );
-        vm.stopPrank();
+        _approveVault(attacker);
+        vm.prank(attacker);
+        vault.deposit(1000e18, 1000e18, 0);
 
         assertEq(half.epochReturnWad(epoch, GHOST_LOWER, GHOST_UPPER), beforeHalf);
         assertEq(uncapped.epochReturnWad(epoch, GHOST_LOWER, GHOST_UPPER), before);
@@ -153,11 +127,7 @@ contract R1WashTradeTest is Test, Deployers {
     // ---------------------------------------------------------------
 
     function _withdrawHalf() internal {
-        hook.removeLiquidity(
-            BaseCustomAccounting.RemoveLiquidityParams(
-                hook.balanceOf(address(this)) / 2, 0, 0, type(uint256).max, 0, 0, bytes32(0)
-            )
-        );
+        vault.withdraw(vault.balanceOf(address(this)) / 2, 0, 0);
     }
 
     /// @param withdrawHalfFirst In both worlds, the main depositor withdraws half the vault early in the epoch, so
@@ -246,10 +216,6 @@ contract R1WashTradeTest is Test, Deployers {
         uint256 t = hook.epochStart(e) + 10;
         if (block.timestamp < t) vm.warp(t);
         hook.checkpoint();
-    }
-
-    function _price() internal view returns (uint160 p) {
-        (p,,,) = manager.getSlot0(key.toId());
     }
 
     function _swapTo(uint160 target) internal {
