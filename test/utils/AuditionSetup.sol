@@ -42,13 +42,21 @@ abstract contract AuditionSetup is Test, Deployers {
             hookAddress
         );
         hook = AuditionHook(hookAddress);
-        vault = new AuditionVault(hook, address(this), _vaultConfig());
+        vault = new AuditionVault(hook, _governor(), _vaultConfig());
         hook.setVault(address(vault));
+        _afterVault();
 
         (key, id) = initPool(currency0, currency1, IHooks(address(hook)), 3000, SQRT_PRICE_1_1);
         _approveVault(address(this));
         vault.deposit(deposit0, deposit1, 0);
     }
+
+    /// @dev Who appoints the vault's manager. Tests that need a real bond manager override this.
+    function _governor() internal virtual returns (address) {
+        return address(this);
+    }
+
+    function _afterVault() internal virtual {}
 
     function _vaultConfig() internal pure virtual returns (AuditionVault.Config memory) {
         return AuditionVault.Config({
@@ -56,7 +64,8 @@ abstract contract AuditionSetup is Test, Deployers {
             minWidth: 600,
             maxTwapDeviation: 200,
             twapWindow: 1800,
-            maxRebalancesPerDay: 24
+            maxRebalancesPerDay: 24,
+            period: 7 days
         });
     }
 

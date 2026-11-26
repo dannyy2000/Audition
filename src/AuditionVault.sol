@@ -20,6 +20,13 @@ import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {CurrencySettler} from "@openzeppelin/uniswap-hooks/utils/CurrencySettler.sol";
 import {AuditionHook} from "./AuditionHook.sol";
 import {GhostMath} from "./libraries/GhostMath.sol";
+import {Settlement} from "./libraries/Settlement.sol";
+
+/// @notice What the vault needs from the bond manager (its governor) at settlement.
+interface IBondManager {
+    function feeWad() external view returns (uint256);
+    function slash(uint256 shortfall, uint256 aum) external returns (uint256 paid);
+}
 
 /// @title AuditionVault
 /// @notice Holds depositors' money in the Audition pool and lets the current manager move it, within guardrails.
@@ -33,6 +40,12 @@ import {GhostMath} from "./libraries/GhostMath.sol";
 ///   range must contain the TWAP, be at least `MIN_WIDTH` wide and sit on valid ticks; at most
 ///   `MAX_REBALANCES_PER_DAY`; and the migration guard requires |spot - TWAP| <= `MAX_TWAP_DEVIATION`, so a price
 ///   pushed inside one block can't trigger a move.
+///
+/// Settlement (`settle`, anyone, once per `PERIOD`): the vault's return is the change in net asset value per
+/// share at the TWAP since the last settlement (so deposits and withdrawals don't distort it). The benchmark is a
+/// passive full-range position over the same interval. Excess = (vault - benchmark) x NAV at the start. A positive
+/// excess pays the manager phi of it, as new shares, only for gains above the high-water mark. A shortfall beyond
+/// the tolerance band is slashed from the manager's bond into the vault.
 contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
     using StateLibrary for IPoolManager;
     using SafeERC20 for IERC20;
@@ -49,11 +62,22 @@ contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
     error RangeExcludesTwap(int24 twapTick);
     error PriceAwayFromTwap(int24 spotTick, int24 twapTick);
     error TooManyRebalances();
+    error SettlementTooEarly();
 
     enum Action {
         Deposit,
         Withdraw,
-        Rebalance
+        Rebalance,
+        Collect
+    }
+
+    struct SettlementPoint {
+        uint256 navPerShareWad;
+        uint256 nav;
+        uint256 feeGrowth0X128;
+        uint256 feeGrowth1X128;
+        int24 tick;
+        uint64 time;
     }
 
     IPoolManager public immutable poolManager;
@@ -65,6 +89,7 @@ contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
     int24 public immutable MAX_TWAP_DEVIATION;
     uint32 public immutable TWAP_WINDOW;
     uint256 public immutable MAX_REBALANCES_PER_DAY;
+    uint32 public immutable PERIOD;
 
     uint256 public constant DEAD_SHARES = 1000;
     address private constant DEAD = 0x000000000000000000000000000000000000dEaD;
@@ -76,10 +101,21 @@ contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
     int24 public managedUpper;
     mapping(uint256 day => uint256) public rebalancesOnDay;
 
+    SettlementPoint public lastSettlement;
+    uint256 public highWaterMarkWad;
+
     event Deposited(address indexed user, uint256 shares, uint256 amount0, uint256 amount1);
     event Withdrawn(address indexed user, uint256 shares, uint256 amount0, uint256 amount1);
     event Rebalanced(address indexed manager, int24 tickLower, int24 tickUpper, int24 twapTick);
     event ManagerSet(address indexed manager);
+    event Settled(
+        address indexed manager,
+        int256 vaultReturnWad,
+        int256 benchmarkReturnWad,
+        int256 excess,
+        uint256 fee,
+        uint256 slashed
+    );
 
     struct Config {
         uint256 baseBps;
@@ -87,6 +123,7 @@ contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
         int24 maxTwapDeviation;
         uint32 twapWindow;
         uint256 maxRebalancesPerDay;
+        uint32 period; // settlement period in seconds
     }
 
     constructor(AuditionHook _hook, address _governor, Config memory c) ERC20("Audition Vault Share", "AUDV") {
@@ -98,6 +135,7 @@ contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
         MAX_TWAP_DEVIATION = c.maxTwapDeviation;
         TWAP_WINDOW = c.twapWindow;
         MAX_REBALANCES_PER_DAY = c.maxRebalancesPerDay;
+        PERIOD = c.period;
     }
 
     // ---------------------------------------------------------------
@@ -144,10 +182,72 @@ contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
     // Manager
     // ---------------------------------------------------------------
 
-    function setManager(address _manager) external {
+    /// @notice Appoint the manager (the bond manager does this when a promoted challenger posts its bond). The
+    /// first settlement period starts now.
+    function setManager(address _manager) external nonReentrant {
         if (msg.sender != governor) revert NotGovernor();
         manager = _manager;
+        poolManager.unlock(abi.encode(Action.Collect, ""));
+        _startPeriod();
         emit ManagerSet(_manager);
+    }
+
+    // ---------------------------------------------------------------
+    // Settlement
+    // ---------------------------------------------------------------
+
+    /// @notice Settle the period against the passive full-range benchmark: pay the fee or take the slash.
+    function settle() external nonReentrant {
+        SettlementPoint memory prev = lastSettlement;
+        if (block.timestamp < prev.time + PERIOD) revert SettlementTooEarly();
+        poolManager.unlock(abi.encode(Action.Collect, ""));
+        SettlementPoint memory cur = _point();
+
+        int256 vaultReturn;
+        int256 benchmarkReturn;
+        int256 excess;
+        uint256 fee;
+        uint256 slashed;
+        if (manager != address(0) && prev.navPerShareWad > 0) {
+            vaultReturn = int256(Math.mulDiv(cur.navPerShareWad, 1e18, prev.navPerShareWad)) - 1e18;
+            unchecked {
+                benchmarkReturn = Settlement.benchmarkReturnWad(
+                    prev.tick,
+                    cur.tick,
+                    cur.feeGrowth0X128 - prev.feeGrowth0X128,
+                    cur.feeGrowth1X128 - prev.feeGrowth1X128,
+                    hook.poolKey().tickSpacing
+                );
+            }
+            excess = (vaultReturn - benchmarkReturn) * int256(prev.nav) / 1e18;
+            if (excess < 0) {
+                slashed = IBondManager(governor).slash(uint256(-excess), prev.nav);
+            } else if (cur.navPerShareWad > highWaterMarkWad) {
+                uint256 aboveMark = Math.mulDiv(cur.navPerShareWad - highWaterMarkWad, totalSupply(), 1e18);
+                Settlement.Params memory p;
+                p.feeWad = IBondManager(governor).feeWad();
+                fee = Settlement.feeValue(p, uint256(excess), aboveMark);
+                _mint(manager, Settlement.feeShares(fee, cur.nav, totalSupply()));
+            }
+        }
+        emit Settled(manager, vaultReturn, benchmarkReturn, excess, fee, slashed);
+        _startPeriod();
+    }
+
+    /// @dev Record the starting point of the next period and lift the high-water mark if the share price rose.
+    function _startPeriod() private {
+        SettlementPoint memory point = _point();
+        lastSettlement = point;
+        if (point.navPerShareWad > highWaterMarkWad) highWaterMarkWad = point.navPerShareWad;
+    }
+
+    function _point() private view returns (SettlementPoint memory point) {
+        point.tick = hook.twapTick(TWAP_WINDOW);
+        point.nav = navAt(point.tick);
+        uint256 supply = totalSupply();
+        point.navPerShareWad = supply == 0 ? 0 : Math.mulDiv(point.nav, 1e18, supply);
+        (point.feeGrowth0X128, point.feeGrowth1X128) = poolManager.getFeeGrowthGlobals(_poolId());
+        point.time = uint64(block.timestamp);
     }
 
     /// @notice Move the managed part of the vault to [tickLower, tickUpper], inside the guardrails.
@@ -205,6 +305,10 @@ contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
         (Action action, bytes memory args) = abi.decode(data, (Action, bytes));
         if (action == Action.Deposit) return _depositCallback(args);
         if (action == Action.Withdraw) return _withdrawCallback(args);
+        if (action == Action.Collect) {
+            _collectFees();
+            return "";
+        }
         _rebalanceCallback(args);
         return "";
     }

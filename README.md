@@ -69,10 +69,10 @@ It turns *"trust my backtest"* into ***"prove it live, then put money behind it.
 | Contract | Responsibility |
 |---|---|
 | `AuditionHook` | The pool side, built on OpenZeppelin `BaseHook` plus the Panoptic-derived `Oracle` library from OpenZeppelin uniswap-hooks. Only the vault may provide liquidity (no JIT), donations are blocked, and it records a TWAP oracle, fee-growth snapshots for ghost scoring, and each epoch's lowest active liquidity (the R1 cap). |
-| `AuditionVault` | Depositors' money: shares, a full-range base layer plus the manager's range, in-kind pro-rata deposits and withdrawals (no price input), and swapless rebalancing inside the manager guardrails and migration guard. Settlement, high-water mark and fee ledger next. |
+| `AuditionVault` | Depositors' money: shares, a full-range base layer plus the manager's range, in-kind pro-rata deposits and withdrawals (no price input), and swapless rebalancing inside the manager guardrails and migration guard. Each period, `settle()` compares net asset value per share at the TWAP with a passive full-range position over the same interval, then pays the fee (as shares, above the high-water mark) or calls the slash. |
 | `ContestRegistry` | Seasons, entry stakes, commit-reveal of ghost ranges, daily paired scores, checkpoint tests, promotion |
-| `BondManager` | Bond sizing, floor, capacity, tolerance band, slashing to depositors, release delay |
-| `Settlement` | Library computing period performance against the benchmark |
+| `BondManager` | The promoted challenger posts a bond sized from its own audition volatility (with a floor) and becomes the manager; slashes go to the vault; an outgoing manager's remaining bond is released after a delay |
+| `Settlement` | Library with the bond, tolerance band, slash, fee and benchmark-return formulas |
 
 ### 3.2 Lifecycle
 
@@ -166,10 +166,12 @@ Fee       = φ × positive excess above the high-water mark
 
 **Worked example:**
 - $1,000,000 AUM, σ = 1.5% per month.
-- Bond = (2.33 − 0.67) × 1.5% ≈ 2.5% → **$25,000**.
-- Tolerance band = 0.67 × 1.5% ≈ 1% → **$10,000**.
-- A month trailing the benchmark by $20,000 → **$10,000** slashed to depositors.
+- Bond = (2.33 − 0.67) × 1.5% = 2.49% → **$24,900**.
+- Tolerance band = 0.67 × 1.5% = 1.005% → **$10,050**.
+- A month trailing the benchmark by $20,000 → **$9,950** slashed to depositors.
 - A month beating it by $12,000 → **$2,400** fee.
+
+These exact figures are checked in `test/Settlement.t.sol`.
 
 **Why the audition and the bond need each other:**
 

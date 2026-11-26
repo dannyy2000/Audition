@@ -36,14 +36,16 @@ The part no other UHI11 entry has: zero-capital ghost auditions with a luck-corr
 |---|---|
 | Architecture split (Thu 26): the hook was 23.5 KB of the 24 KB limit, so money moved to `AuditionVault`. The hook (now `BaseHook`, 15.7 KB) only lets the vault provide liquidity, snapshots the epoch before any liquidity change, and tracks the epoch's lowest **active** liquidity after every swap and withdrawal (the R1 cap, now correct once the manager's range moves liquidity in and out of range) | ✅ |
 | `AuditionVault` (15.6 KB): shares, full-range base layer + manager range + idle, in-kind pro-rata deposits and withdrawals (fees collected first, no price input), swapless rebalance with guardrails (contains TWAP, min width, tick spacing, max per day) and migration guard (\|spot − TWAP\| ≤ δ). 12 tests incl. fuzzed "never charged more than you offered" (10,000 runs; it found a rounding overcharge on large deposits, now fixed), late-depositor fee capture, deposit sandwich, swapless rebalance | ✅ |
-| High-water mark and fee ledger (with settlement) | ⬜ |
-| `Settlement`: live vault vs passive full-range benchmark at TWAP | ⬜ |
-| `BondManager`: bond sized from audition σ, floor, tolerance band, slash to depositors, release delay | ⬜ |
+| `Settlement` library (Fri 27): bond, tolerance band, slash, fee, fee shares, period σ from audition scores, benchmark return. README §5 worked example checked to the exact figures ($24,900 bond, $9,950 slash, $2,400 fee) | ✅ |
+| Vault `settle()`: NAV per share at the TWAP vs a passive full-range position over the same interval (exact, from the pool's fee growth); fee as shares only above the high-water mark; shortfall beyond the tolerance band slashed from the bond into the vault | ✅ |
+| `BondManager`: promoted challenger posts a bond sized from its own audition σ (with floor) and becomes manager; slash paid to the vault; outgoing manager's bond released after a delay. End-to-end tests: range-bound market → vault +3.28% vs benchmark +0.12%, fee exactly 20% of the excess; strong uptrend → vault +4.62% vs +16.2%, bond slashed into the vault; no fee below the high-water mark | ✅ |
+| Capacity limit (deposits capped at Bond / max(b_min, (z − k)σ)) | ⬜ |
 | Migration: guard on `\|spot − TWAP\|`, swapless rebalance into the new manager's range | ⬜ |
 | AI agent v1: commits and reveals on-chain (local anvil); several agents (different models or prompts) plus the volatility bot in one season | ⬜ |
 | R2: real daily information ratio of the volatility bot **and the AI agent** vs passive on ETH/USDC replay; fix season length and α | ⬜ |
 | **Frontend v0**: season leaderboard (each contestant's t-stat vs the bar), AI decision log with reasons | ⬜ |
-| E3 (full lifecycle on real prices) and E4 (bond fairness) | ⬜ |
+| E4 bond fairness (`research/e4_bond.py`): with README parameters (k = 0.67) a skilled manager nets +$22k/yr but still loses **28% of its bond a year to noise**; unskilled loses 99% and nets −$19k. k = 1.5 cuts the skilled loss to 4.8% while unskilled still loses 70% (14.6× more). **Decision pending on k** | 🟡 |
+| E3 (full lifecycle on real prices) | ⬜ |
 | Write update 2 | ⬜ |
 
 ## Final (Dec 3): ship
