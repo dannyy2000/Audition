@@ -27,7 +27,8 @@ import {Settlement} from "../src/libraries/Settlement.sol";
 ///
 /// Testnet: set POOL_MANAGER, TOKEN0 and TOKEN1 (TOKEN0 < TOKEN1, deployer must hold both).
 ///
-/// Season settings (env, with defaults): EPOCH_LENGTH (3600 s; use e.g. 60 for a fast local demo), SLOTS (4).
+/// Season settings (env, with defaults): EPOCH_LENGTH (3600 s), SLOTS (4), GRID (600 ticks; 60 lets contestants
+/// express ~0.6% steps; minimum range width is 2 x GRID).
 /// Promotion bars are one-sided Student-t critical values at 5% / (SLOTS x 4 checkpoints), computed off-chain:
 ///   python3 -c "from scipy.stats import t; S=4; [print(int(round(t.ppf(1-0.05/(S*4), d-1)*1e18))) for d in (21,28,35,42)]"
 contract Deploy is Script {
@@ -39,7 +40,6 @@ contract Deploy is Script {
 
     uint24 constant FEE = 3000;
     int24 constant TICK_SPACING = 60;
-    int24 constant GRID = 600; // ghost ranges sit on a 600-tick grid (~6%)
     int24 constant MAX_ABS_TICK_DELTA = 9116; // oracle: largest tick move recorded per block
     uint160 constant SQRT_PRICE_1_1 = 79228162514264337593543950336;
 
@@ -90,12 +90,16 @@ contract Deploy is Script {
     }
 
     function _audition(Deployed memory d, address deployer, uint32 epochLength, uint256 slots) internal {
+        // Ghost ranges sit on a grid (a multiple of the tick spacing, 60). Finer grids let contestants express finer
+        // ranges at a little more gas per swap (the hook updates every grid tick a swap crosses).
+        int24 grid = int24(int256(vm.envOr("GRID", uint256(600))));
+        int24 minWidth = 2 * grid;
         // The hook's address encodes its permissions: mine a CREATE2 salt that gives the right flag bits.
-        bytes memory args = abi.encode(IPoolManager(d.poolManager), GRID, MAX_ABS_TICK_DELTA, epochLength, deployer);
+        bytes memory args = abi.encode(IPoolManager(d.poolManager), grid, MAX_ABS_TICK_DELTA, epochLength, deployer);
         (address predicted, bytes32 salt) =
             HookMiner.find(CREATE2_FACTORY, FLAGS, type(AuditionHook).creationCode, args);
         d.hook =
-            new AuditionHook{salt: salt}(IPoolManager(d.poolManager), GRID, MAX_ABS_TICK_DELTA, epochLength, deployer);
+            new AuditionHook{salt: salt}(IPoolManager(d.poolManager), grid, MAX_ABS_TICK_DELTA, epochLength, deployer);
         require(address(d.hook) == predicted, "hook address mismatch");
 
         uint256[] memory checkpoints = new uint256[](4);
@@ -112,7 +116,7 @@ contract Deploy is Script {
                 epochsPerDay: 24,
                 capital: 1e18,
                 entryStake: 0.01 ether,
-                minWidth: 1200,
+                minWidth: minWidth,
                 liquidityCapWad: 0.5e18,
                 checkpointDays: checkpoints,
                 barsWad: bars
