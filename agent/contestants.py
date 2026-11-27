@@ -1,4 +1,4 @@
-"""Audition contestants: a volatility bot and an AI agent (Claude).
+"""Audition contestants: a volatility bot and an AI agent (Claude, or any model on OpenRouter).
 
 Every contestant answers the same question each epoch: given relative market statistics, which price range
 should a liquidity position use for the next hour? Answers are percentages around the current price; the
@@ -10,6 +10,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import time
+import urllib.error
+import urllib.request
 from dataclasses import asdict, dataclass
 
 from market import MarketView, price_to_tick, snap
@@ -77,29 +81,59 @@ PROPOSAL_SCHEMA = {
 }
 
 
-class ClaudeRanger:
-    """AI contestant. Uses Claude when credentials are available, otherwise an offline rule (clearly labelled).
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_FALLBACKS = ["google/gemma-4-31b-it:free", "google/gemma-4-26b-a4b-it:free"]
+
+
+def load_dotenv(path: str = ".env") -> None:
+    """Read KEY=VALUE lines from a git-ignored .env into the environment (existing variables win)."""
+    if not os.path.exists(path):
+        return
+    for line in open(path):
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip())
+
+
+class AIRanger:
+    """AI contestant. Provider is picked from the environment:
+
+      ANTHROPIC_API_KEY  -> Claude (claude-opus-5-5)
+      OPENROUTER_API_KEY -> OpenRouter, model from OPENROUTER_MODEL (free models end in ":free")
+      neither            -> an offline rule, clearly labelled in every record
 
     The AI is treated as untrusted like every contestant: its answer is clamped by the same guardrails, and on
     chain its reason is hashed into the commitment before the epoch starts, so it cannot be rewritten later.
     """
 
-    name = "claude"
+    name = "ai"
 
-    def __init__(self, model: str = "claude-opus-5-5", effort: str = "low", offline: bool | None = None):
-        self.model = model
+    def __init__(self, effort: str = "low", offline: bool | None = None):
         self.effort = effort
-        self.offline = offline if offline is not None else not os.environ.get("ANTHROPIC_API_KEY")
         self.client = None
-        if not self.offline:
+        if offline:
+            self.provider, self.model = "offline", None
+        elif os.environ.get("ANTHROPIC_API_KEY"):
             import anthropic
 
+            self.provider, self.model = "anthropic", "claude-opus-5-5"
             self.client = anthropic.Anthropic()
+        elif os.environ.get("OPENROUTER_API_KEY"):
+            self.provider = "openrouter"
+            self.model = os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
+            self._last_call = 0.0
+        else:
+            self.provider, self.model = "offline", None
+        self.offline = self.provider == "offline"
 
     def propose(self, view: MarketView, history: list[dict]) -> Proposal:
         if self.offline:
             return self._offline(view)
-        return self._ask_claude(view, history)
+        prompt = self._prompt(view, history)
+        if self.provider == "anthropic":
+            return self._ask_claude(view, prompt)
+        return self._ask_openrouter(view, prompt)
 
     def _offline(self, view: MarketView) -> Proposal:
         # Stand-in so the pipeline runs without an API key: skew the range toward the 24h trend.
@@ -107,20 +141,23 @@ class ClaudeRanger:
         skew = max(-0.5, min(0.5, view.change_24h_pct / 10))
         return Proposal(-half + skew, half + skew, "offline stand-in: 2.5x vol, skewed to 24h trend", "offline-rule")
 
-    def _ask_claude(self, view: MarketView, history: list[dict]) -> Proposal:
-        import anthropic
-
+    @staticmethod
+    def _prompt(view: MarketView, history: list[dict]) -> str:
         recent = [
             {"range_pct": [h["lower_pct"], h["upper_pct"]], "excess_vs_passive_pct": h["excess_pct"]}
             for h in history[-6:]
         ]
-        prompt = (
+        return (
             "Market statistics for the last 24 hours (relative only):\n"
             + json.dumps(asdict(view))
             + "\n\nYour last decisions and how they did against the passive position:\n"
             + json.dumps(recent)
             + "\n\nChoose the range for the next hour."
         )
+
+    def _ask_claude(self, view: MarketView, prompt: str) -> Proposal:
+        import anthropic
+
         try:
             response = self.client.beta.messages.create(
                 model=self.model,
@@ -140,6 +177,53 @@ class ClaudeRanger:
             return self._fallback(view, f"no answer (stop_reason={response.stop_reason})")
         data = json.loads(text)
         return Proposal(float(data["lower_pct"]), float(data["upper_pct"]), str(data["reason"])[:200], "claude")
+
+    def _ask_openrouter(self, view: MarketView, prompt: str) -> Proposal:
+        # Free models allow 20 requests a minute: keep at least 3.1 s between calls.
+        wait = 3.1 - (time.monotonic() - self._last_call)
+        if wait > 0:
+            time.sleep(wait)
+        self._last_call = time.monotonic()
+        body = {
+            "model": self.model,
+            "models": [self.model, *[m for m in OPENROUTER_FALLBACKS if m != self.model]],
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT + "\nReply with JSON only, matching the schema."},
+                {"role": "user", "content": prompt},
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "proposal", "strict": True, "schema": PROPOSAL_SCHEMA},
+            },
+            "max_tokens": 8000,  # reasoning models think before answering
+        }
+        req = urllib.request.Request(
+            OPENROUTER_URL,
+            data=json.dumps(body).encode(),
+            headers={
+                "Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}",
+                "Content-Type": "application/json",
+                "X-Title": "Audition",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=90) as r:
+                resp = json.load(r)
+        except urllib.error.HTTPError as e:
+            why = "daily free quota or rate limit reached" if e.code == 429 else f"HTTP {e.code}"
+            return self._fallback(view, f"API unavailable ({why})")
+        except (urllib.error.URLError, TimeoutError) as e:
+            return self._fallback(view, f"API unavailable ({type(e).__name__})")
+        if "error" in resp or not resp.get("choices"):
+            return self._fallback(view, f"API error ({resp.get('error', {}).get('message', 'no choices')})"[:120])
+        text = resp["choices"][0]["message"].get("content") or ""
+        m = re.search(r"\{.*\}", text, re.S)  # some models wrap JSON in prose or code fences
+        try:
+            data = json.loads(m.group(0) if m else text)
+            lo, hi, reason = float(data["lower_pct"]), float(data["upper_pct"]), str(data["reason"])[:200]
+        except (ValueError, KeyError, TypeError):
+            return self._fallback(view, "unparseable answer")
+        return Proposal(lo, hi, reason, resp.get("model", self.model))
 
     def _fallback(self, view: MarketView, why: str) -> Proposal:
         p = self._offline(view)

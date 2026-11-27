@@ -9,6 +9,8 @@ Usage:
   python3 agent/replay.py --synthetic --days 7                       # pipeline check, no data or API key
   python3 agent/replay.py --data research/data/ethusdc_1h.csv --days 14
   ANTHROPIC_API_KEY=... python3 agent/replay.py --data ... --days 3  # live Claude calls (24 per day, billed)
+  python3 agent/replay.py --synthetic --days 1                       # OPENROUTER_API_KEY in .env: free model
+                                                                     # (free tier: 50 requests/day = ~2 days)
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from contestants import ClaudeRanger, Guardrails, VolatilityBot, to_ticks  # noqa: E402
+from contestants import AIRanger, Guardrails, VolatilityBot, load_dotenv, to_ticks  # noqa: E402
 from market import FULL_RANGE, epoch_return, load_candles, market_view, synthetic_candles, tick_to_price  # noqa: E402
 
 LOOKBACK = 24
@@ -46,6 +48,7 @@ def main() -> None:
     ap.add_argument("--offline", action="store_true", help="never call the API, even if a key is set")
     ap.add_argument("--log", default="agent/logs/decisions.jsonl")
     args = ap.parse_args()
+    load_dotenv()
 
     hours = LOOKBACK + args.days * 24
     candles = synthetic_candles(hours + 1) if args.synthetic else load_candles(args.data)[-(hours + 1) :]
@@ -53,15 +56,17 @@ def main() -> None:
         sys.exit(f"need {hours + 1} candles, have {len(candles)}")
 
     rails = Guardrails()
-    contestants = [VolatilityBot(), ClaudeRanger(offline=True if args.offline else None)]
+    contestants = [VolatilityBot(), AIRanger(offline=True if args.offline else None)]
     history: dict[str, list[dict]] = {c.name: [] for c in contestants}
     daily: dict[str, list[float]] = {c.name: [] for c in contestants}
     os.makedirs(os.path.dirname(args.log), exist_ok=True)
 
     print(f"source: {'SYNTHETIC random walk (pipeline check only)' if args.synthetic else args.data}")
     for c in contestants:
-        mode = getattr(c, "offline", False)
-        print(f"contestant {c.name}: {'offline stand-in (no API key)' if mode else 'live'}")
+        if isinstance(c, AIRanger):
+            print(f"contestant {c.name}: {c.provider}" + (f" ({c.model})" if c.model else " stand-in (no API key)"))
+        else:
+            print(f"contestant {c.name}: rule")
 
     with open(args.log, "w") as log:
         for day in range(args.days):
