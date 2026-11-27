@@ -254,6 +254,8 @@ The measured gain ÷ cost (16.94) matches the liquidity ratio the formula predic
 
 Checked against Atrium's directory of 759 UHI1–UHI10 submissions ([UHI-Hook-Data](https://github.com/AtriumAcademy/UHI-Hook-Data)): none combines zero-capital live auditions, a multiple-testing-corrected promotion bar, a bond sized from audition results, and automatic migration.
 
+**Literature review:** how managers, traders and forecasters were vetted before (pension funds, incubators, prop-firm challenges, forecasting tournaments, Quantopian, Numerai), the statistics of luck versus skill, incentive design, and DeFi liquidity research, with what Audition took from each: [research/literature-review.md](research/literature-review.md).
+
 ---
 
 ## 9. Theme fit
