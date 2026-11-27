@@ -1,0 +1,315 @@
+import { useMemo, useState } from "react";
+import { tSeries, type Contestant, type Reveal, type Season } from "../chain";
+import type { SeasonState } from "../useSeason";
+
+const pct = (x: number, d = 2) => `${x >= 0 ? "+" : ""}${x.toFixed(d)}%`;
+const tickPct = (tick: number, from: number) => 100 * (Math.pow(1.0001, tick - from) - 1);
+const nextBar = (s: Season) => s.checkpoints.find((c) => c.day > s.daysClosed) ?? s.checkpoints[s.checkpoints.length - 1];
+
+export function LiveSeason({ state }: { state: SeasonState }) {
+  return (
+    <section className="section section--tint" id="live">
+      <div className="container">
+        <div className="section__head section__head--row">
+          <div>
+            <span className="eyebrow eyebrow--plain">Live season</span>
+            <h2>Watch the audition, epoch by epoch</h2>
+            <p className="lead">Every number below is read directly from the contracts.</p>
+          </div>
+          {state.status === "live" && (
+            <span className={`pill ${state.stale ? "pill--warn" : "pill--live"}`}>
+              {!state.stale && <span className="pulse" />}
+              {state.stale ? "Reconnecting…" : `Epoch ${state.season.epoch}`}
+            </span>
+          )}
+        </div>
+        {state.status === "live" ? <Live season={state.season} /> : <Offline state={state} />}
+      </div>
+    </section>
+  );
+}
+
+function Offline({ state }: { state: SeasonState }) {
+  return (
+    <div className="card offline">
+      <h3>{state.status === "loading" ? "Connecting to the chain…" : "No live season connected"}</h3>
+      <p className="muted">
+        Run the local demo: start <code>anvil</code>, deploy with <code>forge script script/Deploy.s.sol</code>, then start a
+        season with <code>python3 agent/live.py --synthetic --days 2</code>.
+      </p>
+      {state.status === "offline" && <p className="small muted mono">{state.error}</p>}
+    </div>
+  );
+}
+
+function Live({ season: s }: { season: Season }) {
+  const bar = nextBar(s);
+  const winner = s.contestants.find((c) => c.address === s.promoted);
+  const day = s.epoch < s.startEpoch ? 0 : Math.min(s.seasonDays, Math.floor((s.epoch - s.startEpoch) / s.epochsPerDay) + 1);
+  return (
+    <div className="live">
+      <div className="kpis">
+        <Kpi label="Season day" value={day ? `${day} / ${s.seasonDays}` : "Registration"} />
+        <Kpi label="Days scored" value={String(s.daysClosed)} />
+        <Kpi label="Next checkpoint" value={bar ? `Day ${bar.day}` : "—"} note={bar ? `bar t ≥ ${bar.bar.toFixed(2)}` : undefined} />
+        <Kpi
+          label="Promoted"
+          value={winner ? winner.name : "Nobody yet"}
+          note={winner ? `on day ${s.promotedOnDay}` : "a lucky streak can't clear the bar"}
+          highlight={!!winner}
+        />
+      </div>
+
+      <div className="live__grid">
+        <Leaderboard season={s} bar={bar?.bar ?? 3} />
+        <VaultCard season={s} />
+      </div>
+
+      <Chart season={s} />
+      <Decisions season={s} />
+    </div>
+  );
+}
+
+function Kpi({ label, value, note, highlight }: { label: string; value: string; note?: string; highlight?: boolean }) {
+  return (
+    <div className={`kpi card${highlight ? " kpi--hi" : ""}`}>
+      <div className="kpi__label">{label}</div>
+      <div className="kpi__value">{value}</div>
+      {note && <div className="kpi__note">{note}</div>}
+    </div>
+  );
+}
+
+function Name({ c }: { c: Contestant }) {
+  return (
+    <span className="who">
+      <span className={`avatar avatar--${c.kind}`}>{c.kind === "ai" ? "AI" : c.kind === "bot" ? "VB" : "?"}</span>
+      <span>
+        <span className="who__name">{c.name}</span>
+        <span className="who__addr mono">
+          {c.address.slice(0, 6)}…{c.address.slice(-4)}
+        </span>
+      </span>
+    </span>
+  );
+}
+
+function Leaderboard({ season: s, bar }: { season: Season; bar: number }) {
+  const rows = [...s.contestants].sort((a, b) => b.tStat - a.tStat);
+  return (
+    <div className="card panel">
+      <div className="panel__head">
+        <h3>Leaderboard</h3>
+        <span className="muted small">vs passive full-range, same price path</span>
+      </div>
+      <div className="table-wrap">
+        <table className="table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Contestant</th>
+              <th className="num hide-sm">Days</th>
+              <th className="num">Avg daily lead</th>
+              <th className="num">t-stat</th>
+              <th className="bar-col">Progress to {bar.toFixed(2)}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((c, i) => (
+              <tr key={c.address}>
+                <td className="muted">{i + 1}</td>
+                <td>
+                  <Name c={c} />
+                </td>
+                <td className="num hide-sm">{c.days}</td>
+                <td className={`num ${c.meanPct >= 0 ? "pos" : "neg"}`}>{c.days ? pct(c.meanPct, 3) : "—"}</td>
+                <td className="num mono strong">{c.tStat.toFixed(2)}</td>
+                <td className="bar-col">
+                  <div className="meter">
+                    <div
+                      className={`meter__fill fill--${c.kind}`}
+                      style={{ width: `${Math.max(2, Math.min(100, (100 * c.tStat) / bar))}%` }}
+                    />
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {rows.length === 0 && <p className="muted">No contestants registered yet.</p>}
+    </div>
+  );
+}
+
+function VaultCard({ season: s }: { season: Season }) {
+  const v = s.vault;
+  const manager = v.manager ? (s.contestants.find((c) => c.address === v.manager)?.name ?? v.manager) : null;
+  const fmt = (x: number, d = 2) => x.toLocaleString(undefined, { maximumFractionDigits: d });
+  return (
+    <div className="card panel vault">
+      <div className="panel__head">
+        <h3>Vault</h3>
+        <span className={`pill ${manager ? "pill--live" : "pill--muted"}`}>{manager ? "Managed" : "Passive"}</span>
+      </div>
+      <div className="vault__value">
+        <div className="muted small">Total value (token1)</div>
+        <div className="vault__big">{v.nav === null ? "—" : fmt(v.nav)}</div>
+      </div>
+      <dl className="kv">
+        <dt>Manager</dt>
+        <dd>{manager ?? "None yet"}</dd>
+        <dt>Shares outstanding</dt>
+        <dd className="mono">{fmt(v.shares)}</dd>
+        <dt>Manager bond</dt>
+        <dd className="mono">{v.bond ? fmt(v.bond, 3) : "—"}</dd>
+      </dl>
+      <p className="small muted">Real deposits. Runs passively until a promoted agent posts its bond.</p>
+    </div>
+  );
+}
+
+function Chart({ season: s }: { season: Season }) {
+  const W = 1000;
+  const H = 300;
+  const pad = { l: 44, r: 56, t: 34, b: 36 };
+  const days = Math.max(s.seasonDays, 2);
+  const series = useMemo(() => s.contestants.map((c) => ({ c, t: tSeries(c.daily) })), [s]);
+  const maxBar = Math.max(...s.checkpoints.map((c) => c.bar), 3);
+  const vals = series.flatMap((x) => x.t);
+  const yMax = Math.min(Math.max(maxBar * 1.25, ...vals, 1), maxBar * 3);
+  const yMin = Math.min(-1, ...vals.map((v) => Math.max(v, -maxBar)));
+  const x = (d: number) => pad.l + ((W - pad.l - pad.r) * d) / days;
+  const y = (v: number) => pad.t + ((H - pad.t - pad.b) * (yMax - Math.max(yMin, Math.min(yMax, v)))) / (yMax - yMin);
+  const ticks = [0, 1, 2, 3].map((k) => Math.round((k * maxBar) / 3 * 10) / 10);
+
+  return (
+    <div className="card panel">
+      <div className="panel__head">
+        <h3>Road to promotion</h3>
+        <div className="legend">
+          {s.contestants.map((c) => (
+            <span key={c.address} className="legend__item">
+              <span className={`dot dot--${c.kind}`} />
+              {c.name}
+            </span>
+          ))}
+          <span className="legend__item">
+            <span className="legend__bar" />
+            Promotion bar
+          </span>
+        </div>
+      </div>
+      <svg viewBox={`0 0 ${W} ${H}`} className="chart" role="img" aria-label="Running t-statistic per contestant by day">
+        {ticks.map((t) => (
+          <g key={t}>
+            <line x1={pad.l} x2={W - pad.r} y1={y(t)} y2={y(t)} className="chart__grid" />
+            <text x={pad.l - 10} y={y(t) + 4} className="chart__tick" textAnchor="end">
+              {t}
+            </text>
+          </g>
+        ))}
+        {s.checkpoints.map((c) => (
+          <g key={c.day}>
+            <line x1={x(c.day)} x2={x(c.day)} y1={pad.t} y2={H - pad.b} className="chart__vline" />
+            <line x1={x(c.day) - 14} x2={x(c.day) + 14} y1={y(c.bar)} y2={y(c.bar)} className="chart__bar" />
+            <text x={x(c.day)} y={y(c.bar) - 9} className="chart__barlabel" textAnchor="middle">
+              t ≥ {c.bar.toFixed(2)}
+            </text>
+            <text x={x(c.day)} y={H - 12} className="chart__tick" textAnchor="middle">
+              Day {c.day}
+            </text>
+          </g>
+        ))}
+        <text x={x(0)} y={H - 12} className="chart__tick" textAnchor="middle">
+          Start
+        </text>
+        {series.map(({ c, t }) =>
+          t.length ? (
+            <g key={c.address} className={`line--${c.kind}`}>
+              <polyline
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={3}
+                strokeLinejoin="round"
+                strokeLinecap="round"
+                points={[`${x(0)},${y(0)}`, ...t.map((v, i) => `${x(i + 1)},${y(v)}`)].join(" ")}
+              />
+              <circle cx={x(t.length)} cy={y(t[t.length - 1])} r={5} fill="currentColor" stroke="white" strokeWidth={2} />
+            </g>
+          ) : null,
+        )}
+      </svg>
+      <p className="small muted">
+        Running t-statistic of each agent's daily lead over passive. Promotion happens only at a checkpoint, above that
+        checkpoint's bar. The bars are set so a no-skill agent gets through in fewer than 5% of seasons, counting every
+        contestant and checkpoint.
+      </p>
+    </div>
+  );
+}
+
+function Decisions({ season: s }: { season: Season }) {
+  const [who, setWho] = useState<"ai" | "all">("ai");
+  const ai = s.contestants.find((c) => c.kind === "ai");
+  const byAddr = new Map(s.contestants.map((c) => [c.address, c]));
+  const items: Reveal[] = s.reveals
+    .filter((r) => who === "all" || !ai || r.contestant === ai.address)
+    .slice(-20)
+    .reverse();
+
+  return (
+    <div className="card panel">
+      <div className="panel__head">
+        <div>
+          <h3>Decision log</h3>
+          <p className="small muted panel__sub">
+            Each range and its reason are sealed <strong>before</strong> the hour and revealed after it, so nothing can be
+            rewritten in hindsight.
+          </p>
+        </div>
+        <div className="tabs" role="tablist">
+          <button role="tab" aria-selected={who === "ai"} className={who === "ai" ? "is-active" : ""} onClick={() => setWho("ai")}>
+            AI agent
+          </button>
+          <button role="tab" aria-selected={who === "all"} className={who === "all" ? "is-active" : ""} onClick={() => setWho("all")}>
+            All
+          </button>
+        </div>
+      </div>
+      {items.length === 0 && <p className="muted">No reveals yet.</p>}
+      <ul className="timeline">
+        {items.map((r) => {
+          const c = byAddr.get(r.contestant);
+          const excess = r.incumbentPct === null ? null : r.returnPct - r.incumbentPct;
+          const from = r.startTick ?? Math.round((r.lower + r.upper) / 2);
+          return (
+            <li key={`${r.contestant}-${r.epoch}`} className="tl">
+              <span className={`tl__dot dot--${c?.kind ?? "other"}`} />
+              <div className="tl__body">
+                <div className="tl__meta">
+                  <span className="tl__epoch">Epoch {r.epoch}</span>
+                  {who === "all" && c && <span className="muted small">{c.name}</span>}
+                  <span className="chip mono">
+                    {pct(tickPct(r.lower, from), 1)} to {pct(tickPct(r.upper, from), 1)}
+                  </span>
+                  {r.reason.startsWith("held: ") && <span className="chip">Held previous range</span>}
+                  {excess !== null && (
+                    <span className={`chip mono ${excess >= 0 ? "chip--pos" : "chip--neg"}`}>
+                      {pct(excess, 3)} vs passive
+                    </span>
+                  )}
+                </div>
+                <p className="tl__reason">{r.reason.replace(/^held: /, "")}</p>
+                <div className="tl__foot mono small muted">
+                  ticks [{r.lower}, {r.upper}] · tx {r.tx.slice(0, 10)}…
+                </div>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
