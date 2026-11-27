@@ -25,7 +25,7 @@ contract BondSettlementTest is AuditionSetup {
     address mgr = makeAddr("manager");
     address mgr2 = makeAddr("manager2");
 
-    Settlement.Params params = Settlement.Params({zWad: 2.33e18, kWad: 0.67e18, bMinWad: 0.02e18, feeWad: 0.2e18});
+    Settlement.Params params = Settlement.Params({zWad: 2.33e18, kWad: 1.28e18, bMinWad: 0.02e18, feeWad: 0.2e18});
 
     function _governor() internal override returns (address) {
         uint256[] memory checkpoints = new uint256[](1);
@@ -191,6 +191,69 @@ contract BondSettlementTest is AuditionSetup {
         assertLt(pps, mark, "still below the mark");
         assertEq(fee, 0, "no fee below the high-water mark");
         assertEq(vault.highWaterMarkWad(), mark, "mark unchanged");
+    }
+
+    /// A manager that fell behind the benchmark earns no fee for a later good period until its cumulative lead
+    /// since appointment is back above its best: lucky weeks cannot be cashed while losing weeks are forgotten.
+    function test_noFeeUntilLeadOverBenchmarkRecovered() public {
+        _appoint(mgr, 0.001e18);
+        vm.prank(mgr);
+        vault.rebalance(-600, 600);
+
+        // Period 1: steady uptrend; the concentrated vault trails the benchmark (partly repaid by the slash).
+        for (uint256 i = 1; i <= 12; i++) {
+            _trade(int24(int256(i * 250)));
+        }
+        _warpPastPeriod();
+        vault.settle();
+        int256 behind = vault.cumulativeExcessWad();
+        assertLt(behind, 0, "behind the benchmark after the slash credit");
+        assertEq(vault.excessMarkWad(), 0);
+        uint256 markAfterTrend = vault.highWaterMarkWad();
+
+        // Period 2: after the trend the vault holds mostly token1, so (swapless) it concentrates just below the
+        // price, where token1 alone can fund the range; the market ranges inside it. The vault beats the benchmark
+        // and its share price makes a new high, but the cumulative lead is still negative.
+        vm.prank(mgr);
+        vault.rebalance(2400, 3060);
+        for (uint256 i; i < 40; i++) {
+            _trade(i % 2 == 0 ? int24(2500) : int24(2950));
+        }
+        _trade(3000);
+        _warpPastPeriod();
+        uint256 sharesBefore = vault.balanceOf(mgr);
+        vm.recordLogs();
+        vault.settle();
+        (int256 vaultReturn, int256 benchReturn, int256 excess, uint256 fee,) = _settledEvent();
+        (uint256 pps,,,,,) = vault.lastSettlement();
+        console2.log("period 2 vault return (bps):    ", vaultReturn / 1e14);
+        console2.log("period 2 benchmark return (bps):", benchReturn / 1e14);
+        console2.log("managed liquidity:", vault.managedLiquidity());
+        console2.log("base liquidity:", vault.baseLiquidity());
+
+        assertGt(excess, 0, "beat the benchmark this period");
+        assertGt(pps, markAfterTrend, "share price at a new high: the old rule alone would have paid a fee");
+        assertLt(vault.cumulativeExcessWad(), 0, "still behind since appointment");
+        assertGt(vault.cumulativeExcessWad(), behind, "but catching up");
+        assertEq(fee, 0, "no fee until the lead is recovered");
+        assertEq(vault.balanceOf(mgr), sharesBefore);
+    }
+
+    /// A new manager starts with a clean record against the benchmark.
+    function test_newManagerStartsFromZeroLead() public {
+        _appoint(mgr, 0.001e18);
+        vm.prank(mgr);
+        vault.rebalance(-600, 600);
+        for (uint256 i = 1; i <= 12; i++) {
+            _trade(int24(int256(i * 250)));
+        }
+        _warpPastPeriod();
+        vault.settle();
+        assertLt(vault.cumulativeExcessWad(), 0);
+
+        _appoint(mgr2, 0.001e18);
+        assertEq(vault.cumulativeExcessWad(), 0);
+        assertEq(vault.excessMarkWad(), 0);
     }
 
     function test_settleOncePerPeriod() public {

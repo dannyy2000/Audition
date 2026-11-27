@@ -153,23 +153,29 @@ The ~4% holds because a season has at most *S* contestants, which is what the fi
 Bond      = AUM × max(b_min, (z − k) × σ)
 Capacity  = Bond / max(b_min, (z − k) × σ)
 Slash     = min(Bond, max(0, −excess − k × σ × AUM))     → paid to depositors
-Fee       = φ × positive excess above the high-water mark
+Fee       = φ × positive excess, only on a new high of the manager's cumulative lead over the
+            benchmark since promotion (slashes credited back) and above the share-price high-water mark
 ```
 
 | Symbol | Meaning | Example |
 |---|---|---|
 | σ | challenger's per-period excess-return volatility, measured in the audition | 1.5% / month |
-| k | tolerance band, in σ units: no slash for normal noise | 0.67 |
+| k | tolerance band, in σ units: no slash for normal noise | 1.28 |
 | z | coverage level | 2.33 (~99%) |
 | b_min | floor, so faked low volatility can't buy a tiny bond | 2% of AUM |
 | φ | performance fee | 20% |
 
 **Worked example:**
 - $1,000,000 AUM, σ = 1.5% per month.
-- Bond = (2.33 − 0.67) × 1.5% = 2.49% → **$24,900**.
-- Tolerance band = 0.67 × 1.5% = 1.005% → **$10,050**.
-- A month trailing the benchmark by $20,000 → **$9,950** slashed to depositors.
-- A month beating it by $12,000 → **$2,400** fee.
+- Bond = max(2%, (2.33 − 1.28) × 1.5% = 1.575%) = 2% → **$20,000** (the floor binds).
+- Tolerance band = 1.28 × 1.5% = 1.92% → **$19,200**.
+- A month trailing the benchmark by $30,000 → **$10,800** slashed to depositors.
+- A month beating it by $12,000, at a new high of the cumulative lead → **$2,400** fee.
+
+**Why k = 1.28** (E4, `research/e4_bond.py`): a wider band protects skilled managers from bad luck, but if it is too
+wide a zero-skill manager profits, because fees paid on new highs behave like an option on noise. The break-even is
+k ≈ 1.31. At k = 1.28 a zero-skill manager loses money on average, a skilled one loses 8.5% of its bond a year to
+noise (28% at k = 0.67), and an unskilled one loses 83%.
 
 These exact figures are checked in `test/Settlement.t.sol`.
 
@@ -195,7 +201,7 @@ These exact figures are checked in `test/Settlement.t.sol`.
 | Sandwich the rebalance | Swapless rebalancing plus the migration guard | Designed |
 | Manager drains the vault | The manager never holds funds; only ranges inside guardrails | Designed |
 | Fake low audition volatility to get a small bond | Bond floor `b_min` | Designed |
-| Deposit just before a known slash to capture it | Deposits and withdrawals queued to settlement boundaries; period snapshots | Designed |
+| Deposit just before a known slash to capture it | **Not yet mitigated:** deposits and withdrawals are immediate, so a late depositor shares a slash. Planned: queue them to settlement boundaries | ⚠️ Open |
 | Closet indexing | Can't clear the promotion bar, so gets replaced | Designed |
 | **R1: wash-trade to inflate a ghost's fee score** | Ghost liquidity capped at ρ = 0.5 × the vault's lowest liquidity during the epoch; see below | ✅ **Tested** (`test/R1WashTrade.t.sol`) |
 | **R2: real strategies may be too noisy to promote in weeks** | See below | 🧪 **Measuring first** |

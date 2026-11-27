@@ -103,6 +103,11 @@ contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
 
     SettlementPoint public lastSettlement;
     uint256 public highWaterMarkWad;
+    /// The current manager's running lead over the benchmark since appointment (sum of per-period excess
+    /// returns, with slashes credited back), and its highest value so far. Fees are paid only on new highs, so a
+    /// manager is never paid twice for the same outperformance, or for luck that a later losing period gives back.
+    int256 public cumulativeExcessWad;
+    int256 public excessMarkWad;
 
     event Deposited(address indexed user, uint256 shares, uint256 amount0, uint256 amount1);
     event Withdrawn(address indexed user, uint256 shares, uint256 amount0, uint256 amount1);
@@ -187,6 +192,7 @@ contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
     function setManager(address _manager) external nonReentrant {
         if (msg.sender != governor) revert NotGovernor();
         manager = _manager;
+        (cumulativeExcessWad, excessMarkWad) = (0, 0);
         poolManager.unlock(abi.encode(Action.Collect, ""));
         _startPeriod();
         emit ManagerSet(_manager);
@@ -220,18 +226,32 @@ contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
                 );
             }
             excess = (vaultReturn - benchmarkReturn) * int256(prev.nav) / 1e18;
+            int256 cumulative = cumulativeExcessWad + (vaultReturn - benchmarkReturn);
             if (excess < 0) {
                 slashed = IBondManager(governor).slash(uint256(-excess), prev.nav);
-            } else if (cur.navPerShareWad > highWaterMarkWad) {
-                uint256 aboveMark = Math.mulDiv(cur.navPerShareWad - highWaterMarkWad, totalSupply(), 1e18);
-                Settlement.Params memory p;
-                p.feeWad = IBondManager(governor).feeWad();
-                fee = Settlement.feeValue(p, uint256(excess), aboveMark);
-                _mint(manager, Settlement.feeShares(fee, cur.nav, totalSupply()));
+                cumulative += int256(Math.mulDiv(slashed, 1e18, prev.nav)); // depositors were repaid this part
+            } else if (cumulative > excessMarkWad && cur.navPerShareWad > highWaterMarkWad) {
+                fee = _payFee(cur, prev.nav, uint256(excess), uint256(cumulative - excessMarkWad));
             }
+            cumulativeExcessWad = cumulative;
+            if (cumulative > excessMarkWad) excessMarkWad = cumulative;
         }
         emit Settled(manager, vaultReturn, benchmarkReturn, excess, fee, slashed);
         _startPeriod();
+    }
+
+    /// @dev The fee is phi x the period's excess, limited to the gain above both marks: the share-price high-water
+    /// mark and the manager's best cumulative lead over the benchmark.
+    function _payFee(SettlementPoint memory cur, uint256 prevNav, uint256 excess, uint256 newLeadWad)
+        private
+        returns (uint256 fee)
+    {
+        uint256 aboveMark = Math.mulDiv(cur.navPerShareWad - highWaterMarkWad, totalSupply(), 1e18);
+        uint256 aboveLead = Math.mulDiv(newLeadWad, prevNav, 1e18);
+        Settlement.Params memory p;
+        p.feeWad = IBondManager(governor).feeWad();
+        fee = Settlement.feeValue(p, excess, Math.min(aboveMark, aboveLead));
+        _mint(manager, Settlement.feeShares(fee, cur.nav, totalSupply()));
     }
 
     /// @dev Record the starting point of the next period and lift the high-water mark if the share price rose.

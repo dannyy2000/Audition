@@ -6,22 +6,21 @@ import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {Settlement} from "../src/libraries/Settlement.sol";
 
 /// @notice The bond, slash and fee rules, checked against the worked example in README §5:
-/// $1,000,000 AUM, sigma = 1.5% per month, z = 2.33, k = 0.67, b_min = 2%, phi = 20%.
+/// $1,000,000 AUM, sigma = 1.5% per month, z = 2.33, k = 1.28, b_min = 2%, phi = 20%.
 contract SettlementTest is Test {
-    Settlement.Params p = Settlement.Params({zWad: 2.33e18, kWad: 0.67e18, bMinWad: 0.02e18, feeWad: 0.2e18});
+    Settlement.Params p = Settlement.Params({zWad: 2.33e18, kWad: 1.28e18, bMinWad: 0.02e18, feeWad: 0.2e18});
     uint256 constant AUM = 1_000_000e18;
     uint256 constant SIGMA = 0.015e18;
 
-    /// README: "Bond = (2.33 - 0.67) x 1.5% ~ 2.5% -> $25,000". Exactly 2.49%: $24,900.
+    /// README: (2.33 - 1.28) x 1.5% = 1.575%, below the 2% floor: $20,000.
     function test_readme_bond() public view {
-        assertEq(Settlement.bondSize(p, AUM, SIGMA), 24_900e18);
+        assertEq(Settlement.bondSize(p, AUM, SIGMA), 20_000e18);
     }
 
-    /// README: "A month trailing the benchmark by $20,000 -> $10,000 slashed". The tolerance band is
-    /// 0.67 x 1.5% x $1M = $10,050, so exactly $9,950 is slashed.
+    /// README: the tolerance band is 1.28 x 1.5% x $1M = $19,200, so trailing by $30,000 slashes $10,800.
     function test_readme_slash() public view {
         uint256 bond = Settlement.bondSize(p, AUM, SIGMA);
-        assertEq(Settlement.slashAmount(p, bond, 20_000e18, SIGMA, AUM), 9_950e18);
+        assertEq(Settlement.slashAmount(p, bond, 30_000e18, SIGMA, AUM), 10_800e18);
     }
 
     /// README: "A month beating it by $12,000 -> $2,400 fee".
@@ -31,12 +30,12 @@ contract SettlementTest is Test {
 
     /// Normal noise inside the tolerance band is never slashed.
     function test_noSlashInsideTolerance() public view {
-        assertEq(Settlement.slashAmount(p, 24_900e18, 10_050e18, SIGMA, AUM), 0);
+        assertEq(Settlement.slashAmount(p, 20_000e18, 19_200e18, SIGMA, AUM), 0);
     }
 
     /// A disastrous period can take at most the whole bond.
     function test_slashCappedAtBond() public view {
-        assertEq(Settlement.slashAmount(p, 24_900e18, 500_000e18, SIGMA, AUM), 24_900e18);
+        assertEq(Settlement.slashAmount(p, 20_000e18, 500_000e18, SIGMA, AUM), 20_000e18);
     }
 
     /// A manager reporting tiny volatility still posts the floor: 2% of AUM.
