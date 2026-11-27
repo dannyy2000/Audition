@@ -22,3 +22,6 @@ MEMORY.md
 
 # Agent decision logs
 agent/logs/
+
+# Local chain deployments (addresses change on every anvil run)
+deployments/31337.json
