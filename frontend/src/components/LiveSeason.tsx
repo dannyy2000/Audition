@@ -45,6 +45,13 @@ function Offline({ state }: { state: SeasonState }) {
 function Live({ season: s }: { season: Season }) {
   const bar = nextBar(s);
   const winner = s.contestants.find((c) => c.address === s.promoted);
+  const manager = s.vault.manager;
+  // The season in which the current manager was promoted (it may be an earlier season than the one on screen).
+  const managerWin = manager
+    ? [...s.lifecycle]
+        .reverse()
+        .find((e): e is Extract<LifecycleEvent, { type: "promoted" }> => e.type === "promoted" && e.who === manager)
+    : undefined;
   const day = s.epoch < s.startEpoch ? 0 : Math.min(s.seasonDays, Math.floor((s.epoch - s.startEpoch) / s.epochsPerDay) + 1);
   return (
     <div className="live">
@@ -53,10 +60,16 @@ function Live({ season: s }: { season: Season }) {
         <Kpi label="Days scored" value={String(s.daysClosed)} />
         <Kpi label="Next checkpoint" value={bar ? `Day ${bar.day}` : "—"} note={bar ? `bar t ≥ ${bar.bar.toFixed(2)}` : undefined} />
         <Kpi
-          label="Promoted"
-          value={winner ? winner.name : "Nobody yet"}
-          note={winner ? `on day ${s.promotedOnDay}` : "a lucky streak can't clear the bar"}
-          highlight={!!winner}
+          label="Vault manager"
+          value={manager ? nameOf(manager) : "None (passive)"}
+          note={
+            manager && managerWin
+              ? `won season ${managerWin.season} on day ${managerWin.day}`
+              : winner
+                ? `${winner.name} won this season on day ${s.promotedOnDay}`
+                : `no winner this season yet: a lucky streak can't clear the bar`
+          }
+          highlight={!!manager}
         />
       </div>
 
