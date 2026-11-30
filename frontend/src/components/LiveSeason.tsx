@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { tSeries, type Contestant, type Reveal, type Season } from "../chain";
+import { nameOf, tSeries, type Contestant, type LifecycleEvent, type Reveal, type Season } from "../chain";
 import type { SeasonState } from "../useSeason";
 
 const pct = (x: number, d = 2) => `${x >= 0 ? "+" : ""}${x.toFixed(d)}%`;
@@ -49,7 +49,7 @@ function Live({ season: s }: { season: Season }) {
   return (
     <div className="live">
       <div className="kpis">
-        <Kpi label="Season day" value={day ? `${day} / ${s.seasonDays}` : "Registration"} />
+        <Kpi label={`Season ${s.season}`} value={day ? `Day ${day} / ${s.seasonDays}` : "Registration"} />
         <Kpi label="Days scored" value={String(s.daysClosed)} />
         <Kpi label="Next checkpoint" value={bar ? `Day ${bar.day}` : "—"} note={bar ? `bar t ≥ ${bar.bar.toFixed(2)}` : undefined} />
         <Kpi
@@ -65,6 +65,7 @@ function Live({ season: s }: { season: Season }) {
         <VaultCard season={s} />
       </div>
 
+      <Lifecycle season={s} />
       <Chart season={s} />
       <Decisions season={s} />
     </div>
@@ -84,7 +85,9 @@ function Kpi({ label, value, note, highlight }: { label: string; value: string; 
 function Name({ c }: { c: Contestant }) {
   return (
     <span className="who">
-      <span className={`avatar avatar--${c.kind}`}>{c.kind === "ai" ? "AI" : c.kind === "bot" ? "VB" : "?"}</span>
+      <span className={`avatar avatar--${c.kind}`}>
+        {c.kind === "ai" ? "AI" : c.kind === "bot" ? "VB" : c.kind === "tight" ? "TB" : "?"}
+      </span>
       <span>
         <span className="who__name">{c.name}</span>
         <span className="who__addr mono">
@@ -164,8 +167,103 @@ function VaultCard({ season: s }: { season: Season }) {
         <dd className="mono">{fmt(v.shares)}</dd>
         <dt>Manager bond</dt>
         <dd className="mono">{v.bond ? fmt(v.bond, 3) : "—"}</dd>
+        {v.range && (
+          <>
+            <dt>Manager's range</dt>
+            <dd className="mono">
+              ticks [{v.range[0]}, {v.range[1]}]
+            </dd>
+          </>
+        )}
+        {v.capacity !== null && (
+          <>
+            <dt>Capacity (bond covers)</dt>
+            <dd className="mono">{fmt(v.capacity)}</dd>
+          </>
+        )}
       </dl>
       <p className="small muted">Real deposits. Runs passively until a promoted agent posts its bond.</p>
+    </div>
+  );
+}
+
+function lifecycleLine(e: LifecycleEvent): { title: string; detail: string; tone: "pos" | "neg" | "info" } {
+  const f = (x: number, d = 3) => x.toLocaleString(undefined, { maximumFractionDigits: d });
+  switch (e.type) {
+    case "season":
+      return { title: `Season ${e.season} started`, detail: "Auditions never stop: a better challenger can take over.", tone: "info" };
+    case "promoted":
+      return {
+        title: `${nameOf(e.who)} promoted`,
+        detail: `Season ${e.season}, day ${e.day}: t = ${e.tStat.toFixed(2)} cleared the luck-corrected bar.`,
+        tone: "pos",
+      };
+    case "bond":
+      return {
+        title: `${nameOf(e.who)} posted a ${f(e.amount)} bond and took over the vault`,
+        detail: `Sized from its own audition: σ = ${(100 * e.sigma).toFixed(3)}% per period on a ${f(e.aum, 1)} vault.`,
+        tone: "info",
+      };
+    case "rebalance":
+      return {
+        title: `${nameOf(e.who)} moved the vault`,
+        detail: `New range ${pct(tickPct(e.lower, e.twap), 2)} to ${pct(tickPct(e.upper, e.twap), 2)} around the TWAP. No swap, inside the guardrails.`,
+        tone: "info",
+      };
+    case "removed":
+      return {
+        title: `${nameOf(e.who)} removed: its bond is used up`,
+        detail: "Nothing left at stake, so the vault goes back to passive until a new winner posts a bond.",
+        tone: "neg",
+      };
+    case "settle":
+      return {
+        title:
+          e.fee > 0
+            ? `Settlement: ${nameOf(e.who)} earned a ${f(e.fee, 4)} fee`
+            : e.slashed > 0
+              ? `Settlement: ${f(e.slashed, 4)} slashed from ${nameOf(e.who)}'s bond to depositors`
+              : `Settlement: ${nameOf(e.who)} within the noise band`,
+        detail: `Vault ${pct(e.vaultPct, 3)} vs passive ${pct(e.benchmarkPct, 3)} over the period.`,
+        tone: e.fee > 0 ? "pos" : e.slashed > 0 ? "neg" : "info",
+      };
+  }
+}
+
+function Lifecycle({ season: s }: { season: Season }) {
+  const items = [...s.lifecycle].reverse().slice(0, 16);
+  return (
+    <div className="card panel">
+      <div className="panel__head">
+        <div>
+          <h3>From audition to manager</h3>
+          <p className="small muted panel__sub">
+            Promotions, bonds, the manager's moves and each settlement against the passive benchmark, straight from
+            the contracts' events.
+          </p>
+        </div>
+      </div>
+      {items.length === 0 ? (
+        <p className="muted">Nothing yet: nobody has cleared the promotion bar, so the vault stays passive.</p>
+      ) : (
+        <ul className="timeline">
+          {items.map((e) => {
+            const l = lifecycleLine(e);
+            return (
+              <li key={`${e.tx}-${e.type}`} className="tl">
+                <span className={`tl__dot tone--${l.tone}`} />
+                <div className="tl__body">
+                  <div className="tl__meta">
+                    <span className="tl__epoch">{l.title}</span>
+                  </div>
+                  <p className="tl__reason small">{l.detail}</p>
+                  <div className="tl__foot mono small muted">tx {e.tx.slice(0, 10)}…</div>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </div>
   );
 }

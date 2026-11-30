@@ -59,6 +59,18 @@ class VolatilityBot:
         return Proposal(-half, half, f"{self.k} x hourly vol ({view.hourly_vol_pct}%)", "rule")
 
 
+class TightBot:
+    """Always the narrowest sensible range around the price: maximum fees while in range, maximum risk outside."""
+
+    name = "tight"
+
+    def __init__(self, half_width_pct: float = 0.5):
+        self.half = half_width_pct
+
+    def propose(self, view: MarketView, history: list[dict]) -> Proposal:
+        return Proposal(-self.half, self.half, f"always +/-{self.half}% around the price", "rule")
+
+
 SYSTEM_PROMPT = """You manage a concentrated liquidity position in an automated market maker pool.
 Each hour you choose a price range for the next hour. The position earns trading fees only while the price is
 inside your range; a narrower range earns more fees per dollar while in range but loses more to price moves

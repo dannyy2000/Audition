@@ -33,10 +33,15 @@ export const client: PublicClient = createPublicClient({
 }) as PublicClient;
 
 // Known contestants. The registry stores addresses only; names are display labels.
-export const LABELS: Record<string, { name: string; kind: "ai" | "bot" }> = {
+export type Kind = "ai" | "bot" | "tight" | "other";
+export const LABELS: Record<string, { name: string; kind: Kind }> = {
   "0x70997970c51812dc3a010c7d01b50e0d17dc79c8": { name: "AI agent", kind: "ai" },
   "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc": { name: "Volatility bot", kind: "bot" },
+  "0x90f79bf6eb2c4f870365e785982e1f101e93b906": { name: "Tight bot", kind: "tight" },
 };
+
+export const nameOf = (a: string | null | undefined) =>
+  a ? (LABELS[a.toLowerCase()]?.name ?? `${a.slice(0, 6)}…${a.slice(-4)}`) : "—";
 
 const WAD = 1e18;
 const num = (x: unknown) => Number(x as bigint) / WAD;
@@ -44,7 +49,7 @@ const num = (x: unknown) => Number(x as bigint) / WAD;
 export type Contestant = {
   address: Address;
   name: string;
-  kind: "ai" | "bot" | "other";
+  kind: Kind;
   days: number;
   meanPct: number;
   tStat: number;
@@ -63,7 +68,26 @@ export type Reveal = {
   tx: string;
 };
 
+export type LifecycleEvent =
+  | { type: "season"; season: number; registry: Address; block: bigint; tx: string }
+  | { type: "promoted"; who: Address; day: number; tStat: number; season: number; block: bigint; tx: string }
+  | { type: "bond"; who: Address; amount: number; sigma: number; aum: number; block: bigint; tx: string }
+  | { type: "rebalance"; who: Address; lower: number; upper: number; twap: number; block: bigint; tx: string }
+  | { type: "removed"; who: Address; block: bigint; tx: string }
+  | {
+      type: "settle";
+      who: Address;
+      vaultPct: number;
+      benchmarkPct: number;
+      excess: number;
+      fee: number;
+      slashed: number;
+      block: bigint;
+      tx: string;
+    };
+
 export type Season = {
+  season: number;
   epoch: number;
   startEpoch: number;
   epochsPerDay: number;
@@ -74,7 +98,15 @@ export type Season = {
   promotedOnDay: number;
   contestants: Contestant[];
   reveals: Reveal[];
-  vault: { manager: Address | null; shares: number; nav: number | null; bond: number };
+  vault: {
+    manager: Address | null;
+    shares: number;
+    nav: number | null;
+    bond: number;
+    capacity: number | null;
+    range: [number, number] | null;
+  };
+  lifecycle: LifecycleEvent[];
 };
 
 const ZERO = "0x0000000000000000000000000000000000000000";
@@ -100,7 +132,8 @@ export function tSeries(daily: number[]): number[] {
 
 export async function loadSeason(d: Deployment): Promise<Season> {
   const R = abis.ContestRegistry;
-  const reg = d.registry;
+  // The current season's registry: the bond manager moves to the next one when a new season starts.
+  const reg = (await read(d.bondManager, abis.BondManager, "registry")) as Address;
   const [epoch, startEpoch, epochsPerDay, seasonDays, daysClosed, promoted, promotedOnDay, count] = await Promise.all([
     read(d.hook, abis.AuditionHook, "currentEpoch"),
     read(reg, R, "START_EPOCH"),
@@ -147,13 +180,18 @@ export async function loadSeason(d: Deployment): Promise<Season> {
     }),
   );
 
-  const reveals = await loadReveals(d);
+  const reveals = await loadReveals(d, reg);
+  const lifecycle = await loadLifecycle(d);
 
-  const [manager, shares, bond] = await Promise.all([
+  const [manager, shares, bond, capacity, lo, hi] = await Promise.all([
     read(d.vault, abis.AuditionVault, "manager"),
     read(d.vault, abis.AuditionVault, "totalSupply"),
     read(d.bondManager, abis.BondManager, "bond"),
+    read(d.bondManager, abis.BondManager, "capacity"),
+    read(d.vault, abis.AuditionVault, "managedLower"),
+    read(d.vault, abis.AuditionVault, "managedUpper"),
   ]);
+  const managed = manager !== ZERO;
   let nav: number | null = null;
   try {
     const twap = await read(d.hook, abis.AuditionHook, "twapTick", [1800]);
@@ -163,6 +201,7 @@ export async function loadSeason(d: Deployment): Promise<Season> {
   }
 
   return {
+    season: lifecycle.filter((e) => e.type === "season").length + 1,
     epoch: Number(epoch),
     startEpoch: Number(startEpoch),
     epochsPerDay: Number(epochsPerDay),
@@ -173,15 +212,104 @@ export async function loadSeason(d: Deployment): Promise<Season> {
     promotedOnDay: Number(promotedOnDay),
     contestants,
     reveals,
-    vault: { manager: manager === ZERO ? null : (manager as Address), shares: num(shares), nav, bond: num(bond) },
+    vault: {
+      manager: managed ? (manager as Address) : null,
+      shares: num(shares),
+      nav,
+      bond: num(bond),
+      capacity: managed ? num(capacity) : null,
+      range: managed && Number(hi) > Number(lo) ? [Number(lo), Number(hi)] : null,
+    },
+    lifecycle,
   };
 }
 
-async function loadReveals(d: Deployment): Promise<Reveal[]> {
+type Log = { args: Record<string, unknown>; transactionHash: string; blockNumber: bigint; logIndex: number };
+
+/** Promotions, bonds, vault moves, settlements and new seasons, in on-chain order. */
+async function loadLifecycle(d: Deployment): Promise<LifecycleEvent[]> {
+  const ev = (address: Address | undefined, abi: unknown, eventName: string) =>
+    client.getContractEvents({ address, abi: abi as never, eventName, fromBlock: 0n } as never) as Promise<Log[]>;
+  const [seasons, promoted, bonds, rebalances, settles, removed] = await Promise.all([
+    ev(d.bondManager, abis.BondManager, "SeasonStarted"),
+    ev(undefined, abis.ContestRegistry, "Promoted"),
+    ev(d.bondManager, abis.BondManager, "BondPosted"),
+    ev(d.vault, abis.AuditionVault, "Rebalanced"),
+    ev(d.vault, abis.AuditionVault, "Settled"),
+    ev(d.bondManager, abis.BondManager, "ManagerRemoved"),
+  ]);
+  const registries = [d.registry.toLowerCase(), ...seasons.map((e) => String(e.args.registry).toLowerCase())];
+  const seasonOf = (addr: string) => registries.indexOf(addr.toLowerCase()) + 1;
+  const tagged: (LifecycleEvent & { i: number })[] = [
+    ...seasons.map((e, k) => ({
+      type: "season" as const,
+      season: k + 2,
+      registry: e.args.registry as Address,
+      block: e.blockNumber,
+      tx: e.transactionHash,
+      i: e.logIndex,
+    })),
+    ...promoted
+      .filter((e) => seasonOf((e as unknown as { address: string }).address) > 0)
+      .map((e) => ({
+        type: "promoted" as const,
+        who: e.args.contestant as Address,
+        day: Number(e.args.day),
+        tStat: num(e.args.tStatWad),
+        season: seasonOf((e as unknown as { address: string }).address),
+        block: e.blockNumber,
+        tx: e.transactionHash,
+        i: e.logIndex,
+      })),
+    ...bonds.map((e) => ({
+      type: "bond" as const,
+      who: e.args.manager as Address,
+      amount: num(e.args.amount),
+      sigma: num(e.args.sigmaWad),
+      aum: num(e.args.aum),
+      block: e.blockNumber,
+      tx: e.transactionHash,
+      i: e.logIndex,
+    })),
+    ...rebalances.map((e) => ({
+      type: "rebalance" as const,
+      who: e.args.manager as Address,
+      lower: Number(e.args.tickLower),
+      upper: Number(e.args.tickUpper),
+      twap: Number(e.args.twapTick),
+      block: e.blockNumber,
+      tx: e.transactionHash,
+      i: e.logIndex,
+    })),
+    ...settles.map((e) => ({
+      type: "settle" as const,
+      who: e.args.manager as Address,
+      vaultPct: 100 * num(e.args.vaultReturnWad),
+      benchmarkPct: 100 * num(e.args.benchmarkReturnWad),
+      excess: num(e.args.excess),
+      fee: num(e.args.fee),
+      slashed: num(e.args.slashed),
+      block: e.blockNumber,
+      tx: e.transactionHash,
+      i: e.logIndex,
+    })),
+    ...removed.map((e) => ({
+      type: "removed" as const,
+      who: e.args.manager as Address,
+      block: e.blockNumber,
+      tx: e.transactionHash,
+      i: e.logIndex,
+    })),
+  ];
+  tagged.sort((a, b) => (a.block === b.block ? a.i - b.i : a.block < b.block ? -1 : 1));
+  return tagged.map(({ i: _i, ...e }) => e as LifecycleEvent);
+}
+
+async function loadReveals(d: Deployment, reg: Address): Promise<Reveal[]> {
   const abi = abis.ContestRegistry as never;
   const [revealed, scored] = await Promise.all([
-    client.getContractEvents({ address: d.registry, abi, eventName: "Revealed", fromBlock: 0n }),
-    client.getContractEvents({ address: d.registry, abi, eventName: "EpochScored", fromBlock: 0n }),
+    client.getContractEvents({ address: reg, abi, eventName: "Revealed", fromBlock: 0n }),
+    client.getContractEvents({ address: reg, abi, eventName: "EpochScored", fromBlock: 0n }),
   ]);
   const incumbent = new Map<number, number>();
   for (const e of scored as { args: { epoch: bigint; incumbentReturnWad: bigint } }[]) {

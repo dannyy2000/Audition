@@ -29,6 +29,7 @@ contract BondManager {
     error ReleaseTooEarly();
     error SeasonNotOver();
     error WrongHook();
+    error BondNotExhausted();
 
     ContestRegistry public registry; // the current season; replaced by the next season once it has finished
     AuditionHook public immutable hook;
@@ -51,6 +52,7 @@ contract BondManager {
     event Slashed(address indexed manager, uint256 shortfall, uint256 paid);
     event BondReleased(address indexed manager, uint256 amount);
     event SeasonStarted(address indexed registry);
+    event ManagerRemoved(address indexed manager);
 
     constructor(
         ContestRegistry _registry,
@@ -134,6 +136,17 @@ contract BondManager {
             quote.safeTransfer(address(vault), paid);
         }
         emit Slashed(manager, shortfall, paid);
+    }
+
+    /// @notice A manager whose bond has been slashed to zero has nothing left at stake and depositors are no longer
+    /// insured, so anyone can remove it: the vault is final-settled and goes back to passive until a newly promoted
+    /// challenger posts a bond.
+    function removeExhausted() external {
+        if (manager == address(0) || bond > 0) revert BondNotExhausted();
+        address gone = manager;
+        vault.setManager(address(0));
+        (manager, sigmaWad) = (address(0), 0);
+        emit ManagerRemoved(gone);
     }
 
     /// @notice An outgoing manager collects what is left of its bond after the release delay.

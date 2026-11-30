@@ -28,7 +28,10 @@ import {Settlement} from "../src/libraries/Settlement.sol";
 /// Testnet: set POOL_MANAGER, TOKEN0 and TOKEN1 (TOKEN0 < TOKEN1, deployer must hold both).
 ///
 /// Season settings (env, with defaults): EPOCH_LENGTH (3600 s), SLOTS (4), GRID (600 ticks; 60 lets contestants
-/// express ~0.6% steps; minimum range width is 2 x GRID).
+/// express ~0.6% steps; minimum range width is 2 x GRID), MIN_DAILY_SD_WAD (0.5%/day risk floor),
+/// VAULT_PERIOD_DAYS (7), VAULT_MIN_WIDTH (600 ticks).
+/// DEMO=1: a short season with checkpoints on days 3-6 and daily settlement, to show the whole lifecycle in minutes:
+///   DEMO=1 GRID=60 VAULT_MIN_WIDTH=240 forge script script/Deploy.s.sol ...
 /// Promotion bars are one-sided Student-t critical values at 5% / (SLOTS x 4 checkpoints), computed off-chain:
 ///   python3 -c "from scipy.stats import t; S=4; [print(int(round(t.ppf(1-0.05/(S*4), d-1)*1e18))) for d in (21,28,35,42)]"
 contract Deploy is Script {
@@ -104,10 +107,19 @@ contract Deploy is Script {
 
         uint256[] memory checkpoints = new uint256[](4);
         uint256[] memory bars = new uint256[](4);
-        (checkpoints[0], bars[0]) = (21, 3_055_021_420_736_675_328);
-        (checkpoints[1], bars[1]) = (28, 2_965_612_929_245_558_272);
-        (checkpoints[2], bars[2]) = (35, 2_915_162_675_864_831_488);
-        (checkpoints[3], bars[3]) = (42, 2_882_773_436_124_692_480);
+        if (vm.envOr("DEMO", false)) {
+            // Demo season: checkpoints on days 3-6. Same method (5% / (4 slots x 4 checkpoints)); fewer days, so
+            // much higher bars.
+            (checkpoints[0], bars[0]) = (3, 12_589_740_561_189_271_552);
+            (checkpoints[1], bars[1]) = (4, 6_895_230_518_289_723_392);
+            (checkpoints[2], bars[2]) = (5, 5_261_057_575_065_802_752);
+            (checkpoints[3], bars[3]) = (6, 4_525_716_258_673_637_376);
+        } else {
+            (checkpoints[0], bars[0]) = (21, 3_055_021_420_736_675_328);
+            (checkpoints[1], bars[1]) = (28, 2_965_612_929_245_558_272);
+            (checkpoints[2], bars[2]) = (35, 2_915_162_675_864_831_488);
+            (checkpoints[3], bars[3]) = (42, 2_882_773_436_124_692_480);
+        }
         d.registry = new ContestRegistry(
             d.hook,
             ContestRegistry.Config({
@@ -127,18 +139,20 @@ contract Deploy is Script {
         // README §5 parameters; k = 1.28 from E4 (research/e4_bond.py).
         Settlement.Params memory params =
             Settlement.Params({zWad: 2.33e18, kWad: 1.28e18, bMinWad: 0.02e18, feeWad: 0.2e18});
-        d.bonds = new BondManager(d.registry, IERC20(d.token1), params, 7, 3 days);
+        // Settlement period: 7 days by default; the demo settles daily (DEMO=1 sets VAULT_PERIOD_DAYS=1 unless given).
+        uint256 periodDays = vm.envOr("VAULT_PERIOD_DAYS", vm.envOr("DEMO", false) ? uint256(1) : uint256(7));
+        d.bonds = new BondManager(d.registry, IERC20(d.token1), params, periodDays, 3 days);
 
         d.vault = new AuditionVault(
             d.hook,
             address(d.bonds),
             AuditionVault.Config({
                 baseBps: 2000,
-                minWidth: 600,
+                minWidth: int24(int256(vm.envOr("VAULT_MIN_WIDTH", uint256(600)))),
                 maxTwapDeviation: 200,
                 twapWindow: 1800,
                 maxRebalancesPerDay: 24,
-                period: 7 days
+                period: uint32(periodDays * 1 days)
             })
         );
         d.hook.setVault(address(d.vault));

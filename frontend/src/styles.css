@@ -19,6 +19,7 @@
   --neg-bg: #fff1f2;
   --ai: #4f46e5;
   --bot: #f59e0b;
+  --tight: #0ea5e9;
   --other: #94a3b8;
   --radius: 14px;
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 3px rgba(15, 23, 42, 0.06);
@@ -576,6 +577,9 @@ code {
 .avatar--bot {
   background: linear-gradient(135deg, #fbbf24, #d97706);
 }
+.avatar--tight {
+  background: linear-gradient(135deg, #38bdf8, #0284c7);
+}
 .avatar--other {
   background: var(--other);
 }
@@ -598,6 +602,9 @@ code {
 .fill--bot {
   background: linear-gradient(90deg, #fbbf24, #f59e0b);
 }
+.fill--tight {
+  background: linear-gradient(90deg, #38bdf8, #0ea5e9);
+}
 .fill--other {
   background: var(--other);
 }
@@ -613,6 +620,9 @@ code {
 }
 .dot--bot {
   background: var(--bot);
+}
+.dot--tight {
+  background: var(--tight);
 }
 .dot--other {
   background: var(--other);
@@ -699,6 +709,9 @@ code {
 .line--bot {
   color: var(--bot);
 }
+.line--tight {
+  color: var(--tight);
+}
 .line--other {
   color: var(--other);
 }
@@ -758,6 +771,15 @@ code {
   margin-top: 7px;
   box-shadow: 0 0 0 4px #fff;
   position: relative;
+}
+.tone--pos {
+  background: var(--pos);
+}
+.tone--neg {
+  background: var(--neg);
+}
+.tone--info {
+  background: var(--indigo-500);
 }
 .tl__body {
   border: 1px solid var(--line);

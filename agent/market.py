@@ -63,6 +63,25 @@ def synthetic_candles(hours: int, seed: int = 7, hourly_vol: float = 0.006, star
     return candles
 
 
+def range_candles(
+    hours: int, seed: int = 11, hourly_vol: float = 0.006, reversion: float = 0.25, start: float = 3000.0
+) -> list[Candle]:
+    """Range-bound prices: a mean-reverting walk around `start` (log-price OU process). Used by the demo, where a
+    regime in which range-picking skill genuinely pays lets the whole lifecycle play out. Not evidence of anything."""
+    import random
+
+    rng = random.Random(seed)
+    candles, x = [], 0.0
+    for _ in range(hours):
+        steps = [x]
+        for _ in range(12):
+            steps.append(steps[-1] - reversion / 12 * steps[-1] + rng.gauss(0, hourly_vol / math.sqrt(12)))
+        prices = [start * math.exp(v) for v in steps]
+        candles.append(Candle(prices[0], max(prices), min(prices), prices[-1]))
+        x = steps[-1]
+    return candles
+
+
 # ---------------------------------------------------------------------------
 # Position maths (same formulas as src/libraries/GhostMath.sol)
 # ---------------------------------------------------------------------------

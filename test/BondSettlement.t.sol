@@ -335,6 +335,32 @@ contract BondSettlementTest is AuditionSetup {
         assertEq(address(bonds.registry()), address(next));
     }
 
+    /// Once slashes have used up the whole bond, the manager has nothing at stake: anyone can remove it, and the
+    /// vault goes back to passive (no manager, no capacity limit) until a new winner bonds.
+    function test_exhaustedBondRemovesManager() public {
+        _appoint(mgr, 0.001e18);
+        vm.expectRevert(BondManager.BondNotExhausted.selector);
+        bonds.removeExhausted();
+
+        vm.prank(mgr);
+        vault.rebalance(-600, 600);
+        for (uint256 i = 1; i <= 12; i++) {
+            _trade(int24(int256(i * 250)));
+        }
+        _warpPastPeriod();
+        vault.settle();
+        assertEq(bonds.bond(), 0, "the trend used up the whole bond");
+
+        vm.prank(makeAddr("anyone"));
+        bonds.removeExhausted();
+        assertEq(vault.manager(), address(0), "vault back to passive");
+        assertEq(bonds.manager(), address(0));
+        assertEq(bonds.capacity(), type(uint256).max);
+        vm.prank(mgr);
+        vm.expectRevert(AuditionVault.NotManager.selector);
+        vault.rebalance(-1200, 1200);
+    }
+
     function test_settleOncePerPeriod() public {
         _appoint(mgr, 0.001e18);
         vm.expectRevert(AuditionVault.SettlementTooEarly.selector);
