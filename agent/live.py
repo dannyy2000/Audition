@@ -95,7 +95,10 @@ class Chain:
         return self.w3.eth.contract(address=address, abi=abi("ContestRegistry"))
 
     def send(self, fn, sender: str, value: int = 0):
-        tx = fn.transact({"from": sender, "value": value})
+        # 50% gas headroom: some calls (e.g. a final settlement on handover) do more work if the clock has moved on
+        # between the gas estimate and the transaction itself.
+        gas = fn.estimate_gas({"from": sender, "value": value})
+        tx = fn.transact({"from": sender, "value": value, "gas": gas * 3 // 2})
         receipt = self.w3.eth.wait_for_transaction_receipt(tx)
         if receipt.status != 1:
             raise RuntimeError(f"transaction failed: {tx.hex()}")
