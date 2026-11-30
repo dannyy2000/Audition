@@ -201,7 +201,9 @@ contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
     /// The new manager's first settlement period starts now.
     function setManager(address _manager) external nonReentrant {
         if (msg.sender != governor) revert NotGovernor();
-        if (manager != address(0) && lastSettlement.navPerShareWad > 0) _settle();
+        if (manager != address(0) && lastSettlement.navPerShareWad > 0 && block.timestamp > lastSettlement.time) {
+            _settle(); // nothing to settle if the period started this very block
+        }
         manager = _manager;
         (cumulativeExcessWad, excessMarkWad) = (0, 0);
         poolManager.unlock(abi.encode(Action.Collect, ""));
