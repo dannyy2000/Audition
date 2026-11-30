@@ -403,6 +403,11 @@ contract AuditionHook is BaseHook {
         emit EpochCheckpointed(epoch, tick, cumulative);
     }
 
+    /// @notice Whether `epoch` has a boundary snapshot. An epoch nobody touched (no swap, no checkpoint) has none.
+    function recorded(uint256 epoch) external view returns (bool) {
+        return _epochSnapshots[epoch].recorded;
+    }
+
     function epochSnapshot(uint256 epoch) public view returns (EpochSnapshot memory s) {
         s = _epochSnapshots[epoch];
         if (!s.recorded) revert SnapshotMissing(epoch);

@@ -342,7 +342,12 @@ contract ContestRegistry {
         uint256 current = hook.currentEpoch();
         if (current == 0) return;
         uint256 previous = current - 1;
-        if (previous >= START_EPOCH && previous < _seasonEndEpoch()) _scoreIncumbent(previous);
+        // Scoring an epoch needs snapshots at its start, end and the epoch before (for the TWAP). If the pool went
+        // untouched for a whole epoch (a quiet hour, or a halted chain), that epoch is void: nobody is scored for it
+        // (closeDay skips unscored epochs), and commits for later epochs still go through.
+        if (previous < START_EPOCH || previous >= _seasonEndEpoch()) return;
+        if (!hook.recorded(previous - 1) || !hook.recorded(previous) || !hook.recorded(current)) return;
+        _scoreIncumbent(previous);
     }
 
     function _scoreIncumbent(uint256 epoch) internal {

@@ -239,6 +239,32 @@ contract ContestRegistryTest is AuditionSetup {
         registry.reveal(start, p.lower, p.upper + GRID, p.salt, "r");
     }
 
+    /// If nobody touches the pool for a whole epoch, that epoch has no snapshot. It becomes void (unscored, so nobody
+    /// is penalised for it) instead of blocking every contestant's next commit.
+    function test_quietEpochIsVoidAndDoesNotBlockCommits() public {
+        uint256 start = registry.START_EPOCH();
+        _toEpoch(start);
+        // Nothing happens for two whole epochs: start + 1 and start + 2 are never touched.
+        vm.warp(hook.epochStart(start + 3) + 10);
+        assertFalse(hook.recorded(start + 1));
+        assertFalse(hook.recorded(start + 2));
+
+        _commit(skilled, start + 4, -1200, 1200, "after the quiet hours"); // would revert with SnapshotMissing
+        (, bool scored) = registry.epochScores(start + 2);
+        assertFalse(scored, "the quiet epoch is void");
+        assertEq(
+            registry.commitments(skilled, start + 4),
+            registry.commitmentFor(
+                skilled,
+                start + 4,
+                -1200,
+                1200,
+                keccak256(abi.encode(skilled, start + 4, "salt")),
+                "after the quiet hours"
+            )
+        );
+    }
+
     function test_commitOnlyForNextEpoch() public {
         uint256 start = registry.START_EPOCH();
         _toEpoch(start);
