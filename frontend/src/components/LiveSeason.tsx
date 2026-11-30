@@ -56,9 +56,21 @@ function Live({ season: s }: { season: Season }) {
   return (
     <div className="live">
       <div className="kpis">
-        <Kpi label={`Season ${s.season}`} value={day ? `Day ${day} / ${s.seasonDays}` : "Registration"} />
-        <Kpi label="Days scored" value={String(s.daysClosed)} />
-        <Kpi label="Next checkpoint" value={bar ? `Day ${bar.day}` : "—"} note={bar ? `bar t ≥ ${bar.bar.toFixed(2)}` : undefined} />
+        <Kpi
+          label={`Season ${s.season}`}
+          value={day ? `Day ${day} of ${s.seasonDays}` : "Registration"}
+          note={day ? "where the clock is" : "the season hasn't started"}
+        />
+        <Kpi
+          label="Days marked"
+          value={`${s.daysClosed} of ${s.seasonDays}`}
+          note="a day is marked once all its picks are revealed"
+        />
+        <Kpi
+          label="Next check"
+          value={s.daysClosed >= s.seasonDays ? "Season over" : bar ? `When day ${bar.day} is marked` : "—"}
+          note={s.daysClosed >= s.seasonDays ? "a new season can start" : bar ? `bar: t ≥ ${bar.bar.toFixed(2)}` : undefined}
+        />
         <Kpi
           label="Vault manager"
           value={manager ? nameOf(manager) : "None (passive)"}
