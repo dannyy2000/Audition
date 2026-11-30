@@ -58,7 +58,8 @@ The part no other UHI11 entry has: zero-capital ghost auditions with a luck-corr
 | Work | Status |
 |---|---|
 | Deploy to Unichain Sepolia; AI agents run a compressed live season | ⬜ |
-| **Frontend v1**: vault page (deposit/withdraw, current manager, bond, fee and slash history), contestant pages, connects to Unichain Sepolia | ⬜ |
+| **Frontend v1** (Mon 30): deposit section with a demo account on the local chain (anvil's public test key) or a browser wallet, test-token faucet, in-kind deposit and 25/50/100% withdraw, plain-language errors (e.g. "vault at capacity"); lifecycle timeline (promotion, bond, moves, settlements, removal, new season). **End-to-end tested in a real headless Chrome** (`frontend/scripts/e2e.py`): connect → faucet → deposit (5.39 shares worth 11.07) → withdraw 50%. Still to do: point it at Unichain Sepolia | 🟡 |
+| Demo with the live AI (Mon 30, model asked once per simulated day): **the AI won season 1** (t = 5.16 vs tight 5.14, volatility bot 4.63; bar 4.53), bonded 40.2 and managed the vault (24 moves); in the volatile season 2 it was slashed 29.1 + 11.1 = its whole bond, removed, vault back to passive; nobody else qualified. 10/12 model answers, 2 labelled fallbacks | ✅ |
 | E5 attack table (wash trading, end-of-period price push, lagged copy) | ⬜ |
 | E6: every README claim mapped to a test | ⬜ |
 | README trimmed to what is built; "Known limitations" section; partner integrations line | ⬜ |

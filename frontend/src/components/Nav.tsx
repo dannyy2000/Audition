@@ -4,6 +4,7 @@ import { Logo } from "./icons";
 const LINKS = [
   { href: "#how", label: "How it works" },
   { href: "#live", label: "Live season" },
+  { href: "#deposit", label: "Deposit" },
   { href: "#safety", label: "Safety" },
   { href: "#faq", label: "FAQ" },
 ];
