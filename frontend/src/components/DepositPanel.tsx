@@ -3,7 +3,8 @@ import { BaseError, ContractFunctionRevertedError, formatUnits, maxUint256, pars
 import abis from "../abis.json";
 import { client, deployment } from "../chain";
 import type { SeasonState } from "../useSeason";
-import { demoWallet, erc20, injectedWallet, IS_LOCAL, write, type Wallet } from "../wallet";
+import { erc20, write, type Wallet } from "../wallet";
+import { Connect } from "./Connect";
 
 type Balances = { t0: bigint; t1: bigint; shares: bigint; supply: bigint; s0: string; s1: string };
 
@@ -26,8 +27,15 @@ function explain(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-export function DepositPanel({ state }: { state: SeasonState }) {
-  const [wallet, setWallet] = useState<Wallet | null>(null);
+export function DepositPanel({
+  state,
+  wallet,
+  setWallet,
+}: {
+  state: SeasonState;
+  wallet: Wallet | null;
+  setWallet: (w: Wallet) => void;
+}) {
   const [bal, setBal] = useState<Balances | null>(null);
   const [amount, setAmount] = useState("10");
   const [busy, setBusy] = useState<string | null>(null);
@@ -69,13 +77,6 @@ export function DepositPanel({ state }: { state: SeasonState }) {
       setBusy(null);
     }
   };
-
-  const connect = (kind: "demo" | "injected") =>
-    run("connect", async () => {
-      const w = kind === "demo" ? demoWallet() : await injectedWallet();
-      setWallet(w);
-      return `Connected ${w.address.slice(0, 6)}…${w.address.slice(-4)}`;
-    });
 
   const faucet = () =>
     run("faucet", async () => {
@@ -128,26 +129,7 @@ export function DepositPanel({ state }: { state: SeasonState }) {
           {!d ? (
             <p className="muted">No deployment found. Deploy first (see the README).</p>
           ) : !wallet ? (
-            <div className="deposit__connect">
-              <div>
-                <h3>Connect to deposit</h3>
-                <p className="muted small">
-                  {IS_LOCAL
-                    ? "Local chain: use the built-in demo account (a public test key, no real funds), or your own wallet."
-                    : "Connect a wallet on Unichain Sepolia testnet."}
-                </p>
-              </div>
-              <div className="deposit__buttons">
-                {IS_LOCAL && (
-                  <button className="btn btn--primary" disabled={!!busy} onClick={() => connect("demo")}>
-                    Use demo account
-                  </button>
-                )}
-                <button className={`btn ${IS_LOCAL ? "btn--ghost" : "btn--primary"}`} disabled={!!busy} onClick={() => connect("injected")}>
-                  Connect wallet
-                </button>
-              </div>
-            </div>
+            <Connect onConnect={setWallet} />
           ) : (
             <div className="deposit__grid">
               <div className="deposit__col">

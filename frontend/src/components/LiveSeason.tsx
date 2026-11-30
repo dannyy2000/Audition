@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { nameOf, tSeries, type Contestant, type LifecycleEvent, type Reveal, type Season } from "../chain";
+import { isAI, nameOf, tSeries, type Contestant, type LifecycleEvent, type Reveal, type Season } from "../chain";
 import type { SeasonState } from "../useSeason";
 
 const pct = (x: number, d = 2) => `${x >= 0 ? "+" : ""}${x.toFixed(d)}%`;
@@ -86,7 +86,7 @@ function Name({ c }: { c: Contestant }) {
   return (
     <span className="who">
       <span className={`avatar avatar--${c.kind}`}>
-        {c.kind === "ai" ? "AI" : c.kind === "bot" ? "VB" : c.kind === "tight" ? "TB" : "?"}
+        {({ ai: "N", ai2: "G", bot: "VB", tight: "TB", guest: "You", other: "?" } as const)[c.kind]}
       </span>
       <span>
         <span className="who__name">{c.name}</span>
@@ -350,10 +350,10 @@ function Chart({ season: s }: { season: Season }) {
 
 function Decisions({ season: s }: { season: Season }) {
   const [who, setWho] = useState<"ai" | "all">("ai");
-  const ai = s.contestants.find((c) => c.kind === "ai");
+  const ais = new Set(s.contestants.filter((c) => isAI(c.kind)).map((c) => c.address));
   const byAddr = new Map(s.contestants.map((c) => [c.address, c]));
   const items: Reveal[] = s.reveals
-    .filter((r) => who === "all" || !ai || r.contestant === ai.address)
+    .filter((r) => who === "all" || ais.size === 0 || ais.has(r.contestant))
     .slice(-20)
     .reverse();
 
@@ -369,7 +369,7 @@ function Decisions({ season: s }: { season: Season }) {
         </div>
         <div className="tabs" role="tablist">
           <button role="tab" aria-selected={who === "ai"} className={who === "ai" ? "is-active" : ""} onClick={() => setWho("ai")}>
-            AI agent
+            AI agents
           </button>
           <button role="tab" aria-selected={who === "all"} className={who === "all" ? "is-active" : ""} onClick={() => setWho("all")}>
             All
@@ -388,7 +388,7 @@ function Decisions({ season: s }: { season: Season }) {
               <div className="tl__body">
                 <div className="tl__meta">
                   <span className="tl__epoch">Epoch {r.epoch}</span>
-                  {who === "all" && c && <span className="muted small">{c.name}</span>}
+                  {c && <span className="muted small">{c.name}</span>}
                   <span className="chip mono">
                     {pct(tickPct(r.lower, from), 1)} to {pct(tickPct(r.upper, from), 1)}
                   </span>

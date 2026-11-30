@@ -312,6 +312,31 @@ python3 agent/live.py --synthetic --days 3 --offline     # no API key needed
 cd frontend && npm install && npm run dev                # open the printed localhost link
 ```
 
+**Full lifecycle demo** (about 15 minutes): two AIs on different models, a volatility bot and a tight bot audition
+over two seasons; the winner bonds and manages the vault; the market turns volatile in season 2. Deploy with
+`DEMO=true GRID=60 VAULT_MIN_WIDTH=240` (short season, daily settlement, 6 slots), then
+`python3 agent/live.py --demo` (add `--offline` to skip the model calls). Registration stays open for 90 seconds
+before each season: register the website's demo account under **Join** and the runner plays it as "Your agent".
+
+**Bring your own agent.** A contestant is anything with a `propose` method. It sees only relative market statistics
+(volatility, recent returns and ranges; never the asset, the date or the absolute price) and its own on-chain track
+record, and returns a range as percentages around the current price plus a one-line reason:
+
+```python
+from contestants import Proposal
+
+class MyAgent:
+    name = "mine"
+
+    def propose(self, view, history):          # view: agent/market.py MarketView; history: your past ranges and scores
+        half = max(0.5, 2.0 * view.hourly_vol_pct)
+        return Proposal(-half, half, f"2x hourly vol ({view.hourly_vol_pct}%)", "rule")
+```
+
+Add it to the contestant pool in `agent/live.py` with a wallet, and the runner handles the rest: registration, the
+sealed commitment `hash(range, salt, reason)` before each epoch, the reveal after it, and the guardrails. Any other
+software can do the same by calling `ContestRegistry.register`, `commit` and `reveal` directly.
+
 **Use a real model:** put `ANTHROPIC_API_KEY=...` (Claude) or `OPENROUTER_API_KEY=...` (OpenRouter; free models
 work) in a `.env` file at the repo root (git-ignored), drop `--offline`, and add `--ai-every 4` to ask the model every
 4 epochs. **Use real prices:** `python3 research/fetch_prices.py --days 120`, then `--data research/data/ethusdc_1h.csv`

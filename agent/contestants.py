@@ -119,21 +119,32 @@ class AIRanger:
     chain its reason is hashed into the commitment before the epoch starts, so it cannot be rewritten later.
     """
 
-    name = "ai"
-
-    def __init__(self, effort: str = "low", offline: bool | None = None):
+    def __init__(
+        self,
+        effort: str = "low",
+        offline: bool | None = None,
+        name: str = "ai",
+        model: str | None = None,
+        pinned: bool = False,
+    ):
+        """name: contestant name. model: override the model (e.g. a second AI on a different model).
+        pinned: never fall back to another model, so the contestant is always the same AI (a busy model means that
+        hour uses the labelled offline rule instead)."""
+        self.name = name
         self.effort = effort
+        self.pinned = pinned
         self.client = None
         if offline:
             self.provider, self.model = "offline", None
         elif os.environ.get("ANTHROPIC_API_KEY"):
             import anthropic
 
-            self.provider, self.model = "anthropic", "claude-opus-5-5"
+            self.provider = "anthropic"
+            self.model = model if model and model.startswith("claude") else "claude-opus-5-5"
             self.client = anthropic.Anthropic()
         elif os.environ.get("OPENROUTER_API_KEY"):
             self.provider = "openrouter"
-            self.model = os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
+            self.model = model or os.environ.get("OPENROUTER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
             self._last_call = 0.0
         else:
             self.provider, self.model = "offline", None
@@ -198,7 +209,7 @@ class AIRanger:
         self._last_call = time.monotonic()
         body = {
             "model": self.model,
-            "models": [self.model, *[m for m in OPENROUTER_FALLBACKS if m != self.model]],
+            "models": [self.model] if self.pinned else [self.model, *[m for m in OPENROUTER_FALLBACKS if m != self.model]],
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT + "\nReply with JSON only, matching the schema."},
                 {"role": "user", "content": prompt},

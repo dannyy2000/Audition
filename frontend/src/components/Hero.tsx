@@ -67,7 +67,10 @@ function LeaderCard({ state }: { state: SeasonState }) {
   const s = state.season;
   const bar = (s.checkpoints.find((c) => c.day > s.daysClosed) ?? s.checkpoints[s.checkpoints.length - 1])?.bar ?? 3;
   const ranked = [...s.contestants].sort((a, b) => b.tStat - a.tStat);
-  const lastAi = [...s.reveals].reverse().find((r) => s.contestants.find((c) => c.address === r.contestant)?.kind === "ai");
+  const lastAi = [...s.reveals].reverse().find((r) => {
+    const k = s.contestants.find((c) => c.address === r.contestant)?.kind;
+    return k === "ai" || k === "ai2";
+  });
   return (
     <div className="leader card">
       <div className="leader__head">
@@ -97,7 +100,9 @@ function LeaderCard({ state }: { state: SeasonState }) {
       ))}
       {lastAi && (
         <div className="leader__quote">
-          <div className="small muted">Latest AI reasoning · epoch {lastAi.epoch}</div>
+          <div className="small muted">
+            Latest AI reasoning · {s.contestants.find((c) => c.address === lastAi.contestant)?.name} · epoch {lastAi.epoch}
+          </div>
           <p>"{lastAi.reason.replace(/^held: /, "")}"</p>
         </div>
       )}

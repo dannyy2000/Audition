@@ -45,11 +45,15 @@ MIN_SQRT_PRICE = 4295128739
 MAX_SQRT_PRICE = 1461446703485210103287273052203988822378723970342
 WAD = 10**18
 ZERO = "0x0000000000000000000000000000000000000000"
-# Anvil's default accounts 1-3 (public test keys; account 0 is the deployer / market / keeper).
+# Anvil's default accounts 1-3 and 5 (public test keys; account 0 is the deployer / market / keeper, account 4 is the
+# website's demo depositor).
 ACCOUNTS = {
     "ai": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
     "volbot": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
     "tight": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "ai2": "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
+    # The website's demo account: if someone registers it from the website, the runner plays for it as "your agent".
+    "guest": "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65",
 }
 REVERTS = (ContractLogicError, ContractCustomError)
 
@@ -147,13 +151,14 @@ class Chain:
 
 
 class Runner:
-    def __init__(self, chain: Chain, candles, p0: float, contestants: dict, ai: AIRanger, args, log):
-        self.chain, self.candles, self.p0, self.contestants, self.ai, self.args, self.log = (
-            chain, candles, p0, contestants, ai, args, log
+    def __init__(self, chain: Chain, candles, p0: float, contestants: dict, args, log):
+        self.chain, self.candles, self.p0, self.contestants, self.args, self.log = (
+            chain, candles, p0, contestants, args, log
         )
         self.history: dict[str, list[dict]] = {n: [] for n in contestants}
         self.latest: dict[str, Proposal] = {}
-        self.held: Proposal | None = None
+        self.held: dict[str, Proposal] = {}  # each live AI's last model answer, reused between calls
+        self.guest = VolatilityBot(k=2.0)  # the strategy "your agent" plays if a guest registers from the website
         self.asked = 0
         self.step = 0
         v = chain.vault.functions
@@ -190,6 +195,14 @@ class Runner:
         for name in self.contestants:
             if not r.isContestant(ACCOUNTS[name]).call():
                 chain.send(r.register(), ACCOUNTS[name], stake)
+        if self.args.registration_wait:
+            print(f"registration open for {self.args.registration_wait}s: anyone can register on the website "
+                  f"({r.contestantCount().call()}/{r.SLOTS().call()} slots taken)")
+            time.sleep(self.args.registration_wait)
+        if r.isContestant(ACCOUNTS["guest"]).call() and "guest" not in self.contestants:
+            self.contestants["guest"] = self.guest
+            self.history["guest"] = []
+            print("a guest registered from the website: the runner plays for it as 'your agent'")
         print("registered: " + ", ".join(self.contestants))
         self.write({"type": "season", "season": season, "registry": reg.address, "start_epoch": start_epoch})
 
@@ -236,12 +249,14 @@ class Runner:
         view = market_view(self.candles, LOOKBACK + cur + 1, LOOKBACK)
         price_rel = tick_to_price(self.chain.tick())
         for name, agent in self.contestants.items():
-            if name == "ai" and not self.ai.offline and self.held is not None and self.step % self.args.ai_every:
-                p = Proposal(self.held.lower_pct, self.held.upper_pct, f"held: {self.held.reason}"[:200], "held")
+            live_ai = isinstance(agent, AIRanger) and not agent.offline
+            if live_ai and name in self.held and self.step % self.args.ai_every:
+                h = self.held[name]
+                p = Proposal(h.lower_pct, h.upper_pct, f"held: {h.reason}"[:200], "held")
             else:
                 p = agent.propose(view, self.history[name])
-                if name == "ai":
-                    self.held, self.asked = p, self.asked + (0 if self.ai.offline else 1)
+                if live_ai:
+                    self.held[name], self.asked = p, self.asked + 1
             self.latest[name] = p
             lower, upper = to_ticks(p, price_rel, rails)
             salt = os.urandom(32)
@@ -364,9 +379,13 @@ def main() -> None:
                           "in season 1, a much more volatile one from season 2")
     ap.add_argument("--days", type=int, default=None, help="days per season (default: the registry's season length)")
     ap.add_argument("--seasons", type=int, default=None, help="seasons to run (default 1; 2 with --demo)")
-    ap.add_argument("--contestants", default=None, help="comma-separated: ai,volbot,tight")
+    ap.add_argument("--contestants", default=None, help="comma-separated: ai,ai2,volbot,tight")
+    ap.add_argument("--ai-model", default=None, help="model for 'ai' (default: OPENROUTER_MODEL or Nemotron)")
+    ap.add_argument("--ai2-model", default="google/gemma-4-31b-it:free", help="model for the second AI, 'ai2'")
     ap.add_argument("--ai-every", type=int, default=1, help="ask the model every N epochs; hold the range between")
     ap.add_argument("--manage-every", type=int, default=3, help="the manager moves the vault at most every N epochs")
+    ap.add_argument("--registration-wait", type=int, default=None,
+                    help="seconds of real time to keep registration open before each season (default 0; 90 in --demo)")
     ap.add_argument("--offline", action="store_true", help="never call the model API")
     ap.add_argument("--rpc", default="http://127.0.0.1:8545")
     ap.add_argument("--deployment", default=os.path.join(ROOT, "deployments", "31337.json"))
@@ -374,7 +393,9 @@ def main() -> None:
     args = ap.parse_args()
     load_dotenv(os.path.join(ROOT, ".env"))
     seasons = args.seasons or (2 if args.demo else 1)
-    names = (args.contestants or ("ai,volbot,tight" if args.demo else "ai,volbot")).split(",")
+    if args.registration_wait is None:
+        args.registration_wait = 90 if args.demo else 0
+    names = (args.contestants or ("ai,ai2,volbot,tight" if args.demo else "ai,volbot")).split(",")
 
     with open(args.deployment) as f:
         chain = Chain(args.rpc, json.load(f))
@@ -396,16 +417,24 @@ def main() -> None:
         sys.exit(f"need {total} candles, have {len(candles)}")
     p0 = candles[LOOKBACK - 1].close  # the pool starts at tick 0 = this price
 
-    ai = AIRanger(offline=True if args.offline else None)
-    pool = {"ai": ai, "volbot": VolatilityBot(), "tight": TightBot()}
+    offline = True if args.offline else None
+    pool = {
+        # Two AIs on different models, each pinned to its own model so a contestant is always the same AI.
+        "ai": AIRanger(offline=offline, name="ai", model=args.ai_model, pinned=True),
+        "ai2": AIRanger(offline=offline, name="ai2", model=args.ai2_model, pinned=True),
+        "volbot": VolatilityBot(),
+        "tight": TightBot(),
+    }
     contestants = {n: pool[n] for n in names}
     print(f"price source: {args.data or ('range-bound demo market' if args.demo else 'synthetic random walk')}")
-    print(f"ai: {ai.provider}" + (f" ({ai.model}), asked every {args.ai_every} epoch(s)" if ai.model else " stand-in"))
+    for n, a in contestants.items():
+        if isinstance(a, AIRanger):
+            print(f"{n}: {a.provider}" + (f" ({a.model}), asked every {args.ai_every} epoch(s)" if a.model else " stand-in"))
 
     os.makedirs(os.path.dirname(args.log), exist_ok=True)
     t0 = time.time()
     with open(args.log, "w") as log:
-        runner = Runner(chain, candles, p0, contestants, ai, args, log)
+        runner = Runner(chain, candles, p0, contestants, args, log)
         for season in range(1, seasons + 1):
             if season > 1:
                 nxt = chain.deploy_next_season(reg, chain.epoch() + 2)

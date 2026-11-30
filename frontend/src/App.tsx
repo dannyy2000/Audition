@@ -4,12 +4,16 @@ import { HowItWorks } from "./components/HowItWorks";
 import { LiveSeason } from "./components/LiveSeason";
 import { Safety } from "./components/Safety";
 import { DepositPanel } from "./components/DepositPanel";
+import { Join } from "./components/Join";
+import { useState } from "react";
+import type { Wallet } from "./wallet";
 import { Faq } from "./components/Faq";
 import { Footer } from "./components/Footer";
 import { useSeason } from "./useSeason";
 
 export default function App() {
   const state = useSeason();
+  const [wallet, setWallet] = useState<Wallet | null>(null);
   return (
     <>
       <Nav />
@@ -17,7 +21,8 @@ export default function App() {
         <Hero state={state} />
         <HowItWorks />
         <LiveSeason state={state} />
-        <DepositPanel state={state} />
+        <Join wallet={wallet} setWallet={setWallet} />
+        <DepositPanel state={state} wallet={wallet} setWallet={setWallet} />
         <Safety />
         <Faq />
       </main>

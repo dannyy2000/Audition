@@ -59,8 +59,9 @@ contract Deploy is Script {
 
     function run() external returns (Deployed memory d) {
         uint32 epochLength = uint32(vm.envOr("EPOCH_LENGTH", uint256(3600)));
-        uint256 slots = vm.envOr("SLOTS", uint256(4));
-        require(slots == 4, "bars below are for SLOTS = 4; recompute them for other values");
+        // The demo season has 6 slots (2 AIs, 2 bots, 2 open for anyone to register); the default season has 4.
+        uint256 slots = vm.envOr("DEMO", false) ? 6 : vm.envOr("SLOTS", uint256(4));
+        require(slots == (vm.envOr("DEMO", false) ? 6 : 4), "bars below are for 4 slots (6 in the demo)");
         address deployer = msg.sender;
 
         vm.startBroadcast();
@@ -108,12 +109,12 @@ contract Deploy is Script {
         uint256[] memory checkpoints = new uint256[](4);
         uint256[] memory bars = new uint256[](4);
         if (vm.envOr("DEMO", false)) {
-            // Demo season: checkpoints on days 3-6. Same method (5% / (4 slots x 4 checkpoints)); fewer days, so
-            // much higher bars.
-            (checkpoints[0], bars[0]) = (3, 12_589_740_561_189_271_552);
-            (checkpoints[1], bars[1]) = (4, 6_895_230_518_289_723_392);
-            (checkpoints[2], bars[2]) = (5, 5_261_057_575_065_802_752);
-            (checkpoints[3], bars[3]) = (6, 4_525_716_258_673_637_376);
+            // Demo season: checkpoints on days 3-6, 6 slots. Same method (5% / (6 slots x 4 checkpoints)); fewer
+            // days, so much higher bars.
+            (checkpoints[0], bars[0]) = (3, 15_443_479_007_040_620_544);
+            (checkpoints[1], bars[1]) = (4, 7_939_750_734_466_191_360);
+            (checkpoints[2], bars[2]) = (5, 5_885_305_081_781_699_584);
+            (checkpoints[3], bars[3]) = (6, 4_982_528_362_247_961_600);
         } else {
             (checkpoints[0], bars[0]) = (21, 3_055_021_420_736_675_328);
             (checkpoints[1], bars[1]) = (28, 2_965_612_929_245_558_272);
