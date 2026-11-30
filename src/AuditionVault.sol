@@ -26,6 +26,8 @@ import {Settlement} from "./libraries/Settlement.sol";
 interface IBondManager {
     function feeWad() external view returns (uint256);
     function slash(uint256 shortfall, uint256 aum) external returns (uint256 paid);
+    /// The vault size (token1 value) the current manager's bond covers; deposits beyond it are refused.
+    function capacity() external view returns (uint256);
 }
 
 /// @title AuditionVault
@@ -63,6 +65,7 @@ contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
     error PriceAwayFromTwap(int24 spotTick, int24 twapTick);
     error TooManyRebalances();
     error SettlementTooEarly();
+    error OverCapacity(uint256 nav, uint256 capacity);
 
     enum Action {
         Deposit,
@@ -164,6 +167,12 @@ contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
             shares -= DEAD_SHARES;
         }
         _mint(msg.sender, shares);
+        if (manager != address(0)) {
+            // Capacity: a bond covers a vault of a given size; growing past it would leave depositors under-insured.
+            uint256 nav = navAt(hook.twapTick(TWAP_WINDOW));
+            uint256 cap = IBondManager(governor).capacity();
+            if (nav > cap) revert OverCapacity(nav, cap);
+        }
         emit Deposited(msg.sender, shares, paid0, paid1);
     }
 
@@ -187,10 +196,12 @@ contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
     // Manager
     // ---------------------------------------------------------------
 
-    /// @notice Appoint the manager (the bond manager does this when a promoted challenger posts its bond). The
-    /// first settlement period starts now.
+    /// @notice Appoint the manager (the bond manager does this when a promoted challenger posts its bond). An
+    /// outgoing manager is settled first for its partial period, so being replaced never escapes a fee or a slash.
+    /// The new manager's first settlement period starts now.
     function setManager(address _manager) external nonReentrant {
         if (msg.sender != governor) revert NotGovernor();
+        if (manager != address(0) && lastSettlement.navPerShareWad > 0) _settle();
         manager = _manager;
         (cumulativeExcessWad, excessMarkWad) = (0, 0);
         poolManager.unlock(abi.encode(Action.Collect, ""));
@@ -204,8 +215,12 @@ contract AuditionVault is ERC20, IUnlockCallback, ReentrancyGuard {
 
     /// @notice Settle the period against the passive full-range benchmark: pay the fee or take the slash.
     function settle() external nonReentrant {
+        if (block.timestamp < lastSettlement.time + PERIOD) revert SettlementTooEarly();
+        _settle();
+    }
+
+    function _settle() private {
         SettlementPoint memory prev = lastSettlement;
-        if (block.timestamp < prev.time + PERIOD) revert SettlementTooEarly();
         poolManager.unlock(abi.encode(Action.Collect, ""));
         SettlementPoint memory cur = _point();
 

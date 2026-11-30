@@ -58,6 +58,11 @@ abstract contract AuditionSetup is Test, Deployers {
 
     function _afterVault() internal virtual {}
 
+    /// @dev When the test contract itself is the vault's governor: no bond, so no capacity limit.
+    function capacity() external pure returns (uint256) {
+        return type(uint256).max;
+    }
+
     function _vaultConfig() internal pure virtual returns (AuditionVault.Config memory) {
         return AuditionVault.Config({
             baseBps: 2000, // 20% stays full range after a rebalance

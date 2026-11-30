@@ -28,26 +28,27 @@ contract BondSettlementTest is AuditionSetup {
     Settlement.Params params = Settlement.Params({zWad: 2.33e18, kWad: 1.28e18, bMinWad: 0.02e18, feeWad: 0.2e18});
 
     function _governor() internal override returns (address) {
+        registry = new ContestRegistry(hook, _seasonConfig());
+        bonds = new BondManager(registry, IERC20(Currency.unwrap(currency1)), params, 7, 3 days);
+        return address(bonds);
+    }
+
+    function _seasonConfig() internal view returns (ContestRegistry.Config memory) {
         uint256[] memory checkpoints = new uint256[](1);
         uint256[] memory bars = new uint256[](1);
         (checkpoints[0], bars[0]) = (2, 1e18);
-        registry = new ContestRegistry(
-            hook,
-            ContestRegistry.Config({
-                slots: 1,
-                startEpoch: 1,
-                epochsPerDay: 24,
-                capital: 1e18,
-                entryStake: 0,
-                minWidth: 1200,
-                liquidityCapWad: 0.5e18,
-                minDailySdWad: 0,
-                checkpointDays: checkpoints,
-                barsWad: bars
-            })
-        );
-        bonds = new BondManager(registry, IERC20(Currency.unwrap(currency1)), params, 7, 3 days);
-        return address(bonds);
+        return ContestRegistry.Config({
+            slots: 1,
+            startEpoch: 1,
+            epochsPerDay: 24,
+            capital: 1e18,
+            entryStake: 0,
+            minWidth: 1200,
+            liquidityCapWad: 0.5e18,
+            minDailySdWad: 0,
+            checkpointDays: checkpoints,
+            barsWad: bars
+        });
     }
 
     function _afterVault() internal override {
@@ -255,6 +256,83 @@ contract BondSettlementTest is AuditionSetup {
         _appoint(mgr2, 0.001e18);
         assertEq(vault.cumulativeExcessWad(), 0);
         assertEq(vault.excessMarkWad(), 0);
+    }
+
+    // ---------------------------------------------------------------
+    // Capacity, replacement and new seasons
+    // ---------------------------------------------------------------
+
+    /// A bond covers a vault of a given size: Bond / max(b_min, (z - k) sigma). Once the vault is at capacity, new
+    /// deposits are refused (depositors would be under-insured); withdrawals always work.
+    function test_capacityLimitsDeposits() public {
+        assertEq(bonds.capacity(), type(uint256).max, "no manager: no limit");
+        _appoint(mgr, 0.001e18);
+        // Tiny audition sigma, so the 2% floor sets the bond: capacity = bond / 2% = the vault's value at bonding.
+        assertApproxEqRel(bonds.capacity(), bonds.bond() * 50, 1e9);
+
+        address late = makeAddr("late");
+        _fund(late, 1000e18);
+        vm.prank(late);
+        vm.expectPartialRevert(AuditionVault.OverCapacity.selector);
+        vault.deposit(10e18, 10e18, 0);
+
+        uint256 shares = vault.balanceOf(address(this));
+        vault.withdraw(shares / 10, 0, 0); // withdrawals are never blocked
+        vm.prank(late);
+        vault.deposit(1e18, 1e18, 0); // back under capacity: allowed again
+    }
+
+    /// A manager replaced mid-period is settled first: it can't escape a slash by being replaced. The slash comes
+    /// out of its own bond, and only the remainder is released.
+    function test_replacementSettlesOutgoingManagerFirst() public {
+        _appoint(mgr, 0.001e18);
+        uint256 firstBond = bonds.bond();
+        vm.prank(mgr);
+        vault.rebalance(-600, 600);
+        for (uint256 i = 1; i <= 12; i++) {
+            _trade(int24(int256(i * 250))); // trend away from the manager's range, well inside the period
+        }
+        (,,,,, uint64 periodStart) = vault.lastSettlement();
+        assertLt(block.timestamp, periodStart + vault.PERIOD(), "mid-period");
+
+        _promote(mgr2, 0.001e18);
+        vm.recordLogs();
+        vm.prank(mgr2);
+        bonds.postBond();
+        (,, int256 excess, uint256 fee, uint256 slashed) = _settledEvent();
+
+        assertLt(excess, 0, "outgoing manager trailed the benchmark");
+        assertEq(fee, 0);
+        assertGt(slashed, 0, "and was slashed on the way out");
+        assertEq(bonds.releasable(mgr), firstBond - slashed, "only the remainder is released");
+        assertEq(vault.manager(), mgr2);
+        assertEq(bonds.manager(), mgr2);
+    }
+
+    /// Auditions never stop: once a season has finished, the deployer connects the next one, whose winner can then
+    /// replace the manager. Only for the same pool, and only after the current season is over.
+    function test_startNextSeason() public {
+        ContestRegistry next = new ContestRegistry(hook, _seasonConfig());
+
+        vm.prank(mgr);
+        vm.expectRevert(BondManager.NotDeployer.selector);
+        bonds.startSeason(next);
+
+        vm.expectRevert(BondManager.SeasonNotOver.selector);
+        bonds.startSeason(next);
+
+        // Finish the current season (2 days).
+        vm.mockCall(address(registry), abi.encodeWithSelector(registry.daysClosed.selector), abi.encode(uint256(2)));
+        address otherHook = makeAddr("otherHook");
+        ContestRegistry wrong = ContestRegistry(makeAddr("wrongRegistry"));
+        vm.mockCall(address(wrong), abi.encodeWithSelector(registry.hook.selector), abi.encode(otherHook));
+        vm.expectRevert(BondManager.WrongHook.selector);
+        bonds.startSeason(wrong);
+
+        vm.expectEmit(true, false, false, false, address(bonds));
+        emit BondManager.SeasonStarted(address(next));
+        bonds.startSeason(next);
+        assertEq(address(bonds.registry()), address(next));
     }
 
     function test_settleOncePerPeriod() public {

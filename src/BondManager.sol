@@ -2,6 +2,7 @@
 pragma solidity ^0.8.26;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ContestRegistry} from "./ContestRegistry.sol";
 import {AuditionHook} from "./AuditionHook.sol";
@@ -26,8 +27,10 @@ contract BondManager {
     error VaultAlreadySet();
     error NothingToRelease();
     error ReleaseTooEarly();
+    error SeasonNotOver();
+    error WrongHook();
 
-    ContestRegistry public immutable registry;
+    ContestRegistry public registry; // the current season; replaced by the next season once it has finished
     AuditionHook public immutable hook;
     IERC20 public immutable quote; // bonds and slashes are in the pool's token1
     address private immutable deployer;
@@ -47,6 +50,7 @@ contract BondManager {
     event BondPosted(address indexed manager, uint256 amount, uint256 sigmaWad, uint256 aum);
     event Slashed(address indexed manager, uint256 shortfall, uint256 paid);
     event BondReleased(address indexed manager, uint256 amount);
+    event SeasonStarted(address indexed registry);
 
     constructor(
         ContestRegistry _registry,
@@ -71,6 +75,23 @@ contract BondManager {
         vault = _vault;
     }
 
+    /// @notice Connect the next season once the current one has finished. Auditions never stop: the next season's
+    /// winner posts its bond and replaces the manager (after the outgoing manager's final settlement).
+    function startSeason(ContestRegistry next) external {
+        if (msg.sender != deployer) revert NotDeployer();
+        if (next.hook() != hook) revert WrongHook();
+        if (registry.daysClosed() < registry.SEASON_DAYS()) revert SeasonNotOver();
+        registry = next;
+        emit SeasonStarted(address(next));
+    }
+
+    /// @notice The vault size (token1 value) the current bond covers: Bond / max(b_min, (z - k) x sigma).
+    /// Unlimited while there is no manager. Shrinks when the bond is slashed.
+    function capacity() external view returns (uint256) {
+        if (manager == address(0)) return type(uint256).max;
+        return Math.mulDiv(bond, 1e18, Settlement.bondFractionWad(params, sigmaWad));
+    }
+
     function feeWad() external view returns (uint256) {
         return params.feeWad;
     }
@@ -93,12 +114,14 @@ contract BondManager {
         (amount, sigma, aum) = requiredBond();
         quote.safeTransferFrom(msg.sender, address(this), amount);
 
-        if (manager != address(0)) {
-            releasable[manager] += bond;
-            releaseAt[manager] = block.timestamp + RELEASE_DELAY;
+        // The vault settles the outgoing manager first; any slash comes out of its bond, still recorded here.
+        address outgoing = manager;
+        vault.setManager(promoted);
+        if (outgoing != address(0)) {
+            releasable[outgoing] += bond;
+            releaseAt[outgoing] = block.timestamp + RELEASE_DELAY;
         }
         (manager, bond, sigmaWad) = (promoted, amount, sigma);
-        vault.setManager(promoted);
         emit BondPosted(promoted, amount, sigma, aum);
     }
 

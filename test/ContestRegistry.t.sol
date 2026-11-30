@@ -70,6 +70,16 @@ contract ContestRegistryTest is AuditionSetup {
         });
     }
 
+    /// The season has a fixed number of slots S, and the promotion bar is set for S: registering more contestants
+    /// (to dilute the bar or crowd out challengers) is refused.
+    function test_registrationBeyondSlotsReverts() public {
+        address extra = makeAddr("extra");
+        vm.deal(extra, 1 ether);
+        vm.prank(extra);
+        vm.expectRevert(ContestRegistry.SeasonFull.selector);
+        registry.register{value: STAKE}();
+    }
+
     // ---------------------------------------------------------------
     // Risk floor (research/e7_betting.py)
     // ---------------------------------------------------------------
