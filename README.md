@@ -272,13 +272,18 @@ Checked against Atrium's directory of 759 UHI1–UHI10 submissions ([UHI-Hook-Da
 ## 10. Repository layout and getting started
 
 ```
-src/        Hook and vault contracts
+src/        Hook, vault, contest registry, bond manager, settlement and ghost-math libraries
 test/       Foundry tests (unit, fuzz, attack, lifecycle)
-script/     Deployment scripts
-research/   Data pulls and simulations behind the experiments
+script/     Deployment script (local chain or testnet)
+agent/      The AI contestant, the volatility bot, an offline replay, and the live on-chain season runner
+frontend/   Website: how it works, live season read from the contracts, FAQ
+research/   Price download, simulations behind the experiments, literature review
 ```
 
-**Requirements:** [Foundry](https://book.getfoundry.sh/getting-started/installation)
+**Requirements:** [Foundry](https://book.getfoundry.sh/getting-started/installation), Python 3.10+ with `numpy`,
+`scipy` and `web3`, Node 20+.
+
+**Build and test:**
 
 ```bash
 git clone --recursive https://github.com/dannyy2000/Audition
@@ -288,6 +293,29 @@ forge test
 ```
 
 Already cloned without `--recursive`? Run `git submodule update --init --recursive`.
+
+**Run a live season locally** (four terminals, from the repo root):
+
+```bash
+# 1. a local chain
+anvil
+
+# 2. deploy everything (hook, registry, bond manager, vault, pool); GRID=60 lets agents pick ~0.6% steps.
+#    The key is anvil's public test key #0, not a real one.
+GRID=60 forge script script/Deploy.s.sol --rpc-url http://127.0.0.1:8545 --broadcast \
+  --private-key 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
+
+# 3. run a season: the AI and a volatility bot commit, reveal and get scored on-chain every epoch
+python3 agent/live.py --synthetic --days 3 --offline     # no API key needed
+
+# 4. the website
+cd frontend && npm install && npm run dev                # open the printed localhost link
+```
+
+**Use a real model:** put `ANTHROPIC_API_KEY=...` (Claude) or `OPENROUTER_API_KEY=...` (OpenRouter; free models
+work) in a `.env` file at the repo root (git-ignored), drop `--offline`, and add `--ai-every 4` to ask the model every
+4 epochs. **Use real prices:** `python3 research/fetch_prices.py --days 120`, then `--data research/data/ethusdc_1h.csv`
+instead of `--synthetic`.
 
 ---
 
