@@ -62,6 +62,7 @@ contract ContestRegistry {
         uint256 entryStake; // native currency, refunded after the season
         int24 minWidth; // guardrail: minimum range width in ticks
         uint256 liquidityCapWad; // rho
+        uint256 minDailySdWad; // risk floor: the t-statistic never assumes a daily sd below this (0 = off)
         uint256[] checkpointDays; // e.g. 21, 28, 35, 42 (strictly increasing, last = season length)
         uint256[] barsWad; // one-sided Student-t critical values at alpha / (slots * checkpoints)
     }
@@ -86,6 +87,7 @@ contract ContestRegistry {
     uint256 public immutable ENTRY_STAKE;
     int24 public immutable MIN_WIDTH;
     uint256 public immutable LIQUIDITY_CAP_WAD;
+    uint256 public immutable MIN_DAILY_SD_WAD;
     int24 public immutable INCUMBENT_LOWER;
     int24 public immutable INCUMBENT_UPPER;
 
@@ -142,6 +144,7 @@ contract ContestRegistry {
         ENTRY_STAKE = c.entryStake;
         MIN_WIDTH = c.minWidth;
         LIQUIDITY_CAP_WAD = c.liquidityCapWad;
+        MIN_DAILY_SD_WAD = c.minDailySdWad;
         checkpointDays = c.checkpointDays;
         barsWad = c.barsWad;
 
@@ -257,17 +260,25 @@ contract ContestRegistry {
     }
 
     /// @notice Paired t-statistic of a contestant's daily scores, in WAD. Zero with fewer than 2 days.
-    /// t = mean / (sd / sqrt(n)) = S1 * sqrt(n - 1) / sqrt(n * S2 - S1^2).
     function tStatWad(address who) public view returns (int256) {
         Stats memory st = stats[who];
-        if (st.count < 2) return 0;
-        uint256 s1Abs = uint256(st.sumWad >= 0 ? st.sumWad : -st.sumWad);
+        return tStatOf(st.count, st.sumWad, st.sumSqWad2);
+    }
+
+    /// @notice t = mean / (sd / sqrt(n)) = S1 * sqrt(n - 1) / sqrt(n * S2 - S1^2), with sd floored at
+    /// MIN_DAILY_SD_WAD. The floor stops a "tail seller" (small gains most days, a rare large loss not yet seen)
+    /// from looking risk-free: its measured sd is tiny, so without a floor its t explodes (research/e7_betting.py).
+    function tStatOf(uint256 n, int256 sumWad, uint256 sumSqWad2) public view returns (int256) {
+        if (n < 2) return 0;
+        uint256 s1Abs = uint256(sumWad >= 0 ? sumWad : -sumWad);
         uint256 s1Sq = s1Abs * s1Abs;
-        uint256 nS2 = st.count * st.sumSqWad2;
-        uint256 spread = nS2 > s1Sq ? nS2 - s1Sq : 0;
-        if (spread == 0) return st.sumWad > 0 ? type(int256).max : (st.sumWad < 0 ? type(int256).min : int256(0));
-        uint256 t = Math.mulDiv(s1Abs, Math.sqrt((st.count - 1) * WAD * WAD), Math.sqrt(spread));
-        return st.sumWad >= 0 ? int256(t) : -int256(t);
+        uint256 nS2 = n * sumSqWad2;
+        uint256 spread = nS2 > s1Sq ? nS2 - s1Sq : 0; // = n (n - 1) sd^2
+        uint256 floorSpread = n * (n - 1) * MIN_DAILY_SD_WAD * MIN_DAILY_SD_WAD;
+        if (spread < floorSpread) spread = floorSpread;
+        if (spread == 0) return sumWad > 0 ? type(int256).max : (sumWad < 0 ? type(int256).min : int256(0));
+        uint256 t = Math.mulDiv(s1Abs, Math.sqrt((n - 1) * WAD * WAD), Math.sqrt(spread));
+        return sumWad >= 0 ? int256(t) : -int256(t);
     }
 
     function _maybePromote(uint256 dayNumber) internal {

@@ -41,6 +41,7 @@ contract BondSettlementTest is AuditionSetup {
                 entryStake: 0,
                 minWidth: 1200,
                 liquidityCapWad: 0.5e18,
+                minDailySdWad: 0,
                 checkpointDays: checkpoints,
                 barsWad: bars
             })

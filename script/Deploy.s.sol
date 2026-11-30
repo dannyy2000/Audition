@@ -118,6 +118,7 @@ contract Deploy is Script {
                 entryStake: 0.01 ether,
                 minWidth: minWidth,
                 liquidityCapWad: 0.5e18,
+                minDailySdWad: vm.envOr("MIN_DAILY_SD_WAD", uint256(0.005e18)), // 0.5%/day, from R2 on real prices
                 checkpointDays: checkpoints,
                 barsWad: bars
             })

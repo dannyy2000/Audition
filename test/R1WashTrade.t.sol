@@ -187,6 +187,7 @@ contract R1WashTradeTest is AuditionSetup {
             entryStake: 0,
             minWidth: 1200,
             liquidityCapWad: liquidityCapWad,
+            minDailySdWad: 0,
             checkpointDays: checkpoints,
             barsWad: bars
         });

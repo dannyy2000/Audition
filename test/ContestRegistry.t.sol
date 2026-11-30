@@ -64,9 +64,65 @@ contract ContestRegistryTest is AuditionSetup {
             entryStake: STAKE,
             minWidth: 1200,
             liquidityCapWad: 0.5e18, // rho: see test/R1WashTrade.t.sol
+            minDailySdWad: 0,
             checkpointDays: checkpoints,
             barsWad: bars
         });
+    }
+
+    // ---------------------------------------------------------------
+    // Risk floor (research/e7_betting.py)
+    // ---------------------------------------------------------------
+
+    /// A "tail seller" gains a little every day and has not yet hit its rare large loss: its measured daily sd is
+    /// zero, so without a floor its t-statistic is infinite and it clears any bar. With the 0.5%/day floor its t is
+    /// mean / (floor / sqrt(n)) = 0.1% / (0.5% / sqrt(21)) = 0.92: nowhere near the bar.
+    function test_riskFloor_tailSellerIsNotPromotable() public {
+        ContestRegistry floored = _registryWithFloor(0.005e18);
+        uint256 n = 21;
+        int256 sum = int256(n) * 0.001e18;
+        uint256 sumSq = n * 0.001e18 * 0.001e18;
+
+        assertEq(registry.tStatOf(n, sum, sumSq), type(int256).max, "no floor: looks infinitely skilled");
+        int256 t = floored.tStatOf(n, sum, sumSq);
+        assertApproxEqRel(uint256(t), 0.9165e18, 0.001e18);
+        assertLt(t, 3e18, "far below any promotion bar");
+    }
+
+    /// For an agent whose real daily sd is above the floor, the floor changes nothing.
+    function test_riskFloor_noEffectAboveTheFloor() public {
+        ContestRegistry floored = _registryWithFloor(0.005e18);
+        // 20 days alternating +1.5% and -0.5%: mean 0.5%, sd ~1.03% (> 0.5% floor).
+        uint256 n = 20;
+        int256 sum = 10 * 0.015e18 - 10 * 0.005e18;
+        uint256 sumSq = 10 * 0.015e18 * 0.015e18 + 10 * 0.005e18 * 0.005e18;
+        assertEq(floored.tStatOf(n, sum, sumSq), registry.tStatOf(n, sum, sumSq));
+        assertGt(registry.tStatOf(n, sum, sumSq), 0);
+    }
+
+    /// The floor only ever lowers |t|: it can block a promotion, never cause one.
+    function testFuzz_riskFloorOnlyLowersT(uint8 nSeed, int64 meanSeed, uint64 sdSeed) public {
+        ContestRegistry floored = _registryWithFloor(0.005e18);
+        uint256 n = bound(nSeed, 2, 60);
+        int256 mean = int256(bound(meanSeed, -0.05e18, 0.05e18));
+        uint256 sd = bound(sdSeed, 0, 0.05e18);
+        // Sums for n values with this mean and (population) sd: S1 = n mean, S2 = n (mean^2 + sd^2).
+        int256 sum = int256(n) * mean;
+        uint256 sumSq = n * (uint256(mean * mean) + sd * sd);
+        int256 plain = registry.tStatOf(n, sum, sumSq);
+        int256 withFloor = floored.tStatOf(n, sum, sumSq);
+        assertLe(_abs(withFloor), _abs(plain));
+        assertTrue((withFloor >= 0) == (plain >= 0) || withFloor == 0);
+    }
+
+    function _abs(int256 x) internal pure returns (uint256) {
+        return x >= 0 ? uint256(x) : (x == type(int256).min ? uint256(type(int256).max) + 1 : uint256(-x));
+    }
+
+    function _registryWithFloor(uint256 floorWad) internal returns (ContestRegistry) {
+        ContestRegistry.Config memory c = _config();
+        c.minDailySdWad = floorWad;
+        return new ContestRegistry(hook, c);
     }
 
     // ---------------------------------------------------------------
