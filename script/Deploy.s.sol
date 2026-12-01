@@ -127,7 +127,7 @@ contract Deploy is Script {
             ContestRegistry.Config({
                 slots: slots,
                 startEpoch: vm.envOr("START_EPOCH", uint256(1)), // later on a public chain: time to register
-                epochsPerDay: 24,
+                epochsPerDay: vm.envOr("EPOCHS_PER_DAY", uint256(24)),
                 capital: 1e18,
                 entryStake: vm.envOr("ENTRY_STAKE", uint256(0.01 ether)),
                 minWidth: minWidth,
@@ -144,7 +144,7 @@ contract Deploy is Script {
         // Settlement period: 7 days by default; the demo settles daily (DEMO=1 sets VAULT_PERIOD_DAYS=1 unless given).
         uint256 periodDays = vm.envOr("VAULT_PERIOD_DAYS", vm.envOr("DEMO", false) ? uint256(1) : uint256(7));
         // A settlement period is `periodDays` season days; with short epochs (EPOCH_LENGTH) a season day is shorter.
-        uint256 periodSeconds = periodDays * 24 * uint256(epochLength);
+        uint256 periodSeconds = periodDays * vm.envOr("EPOCHS_PER_DAY", uint256(24)) * uint256(epochLength);
         d.bonds = new BondManager(d.registry, IERC20(d.token1), params, periodDays, 3 days);
 
         d.vault = new AuditionVault(
