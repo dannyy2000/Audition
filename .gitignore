@@ -28,3 +28,6 @@ deployments/31337.json
 
 # Raw research notes (the review in research/literature-review.md is the published version)
 research_notes/
+
+# Testnet contestant wallets (private keys)
+agent/.testnet-keys.json

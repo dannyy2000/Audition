@@ -79,7 +79,11 @@ class Chain:
         self.bonds = c(address=deployment["bondManager"], abi=abi("BondManager"))
         self.token1 = c(address=deployment["token1"], abi=abi("MockERC20"))
         self.router = c(address=deployment["swapRouter"], abi=abi("PoolSwapTest"))
-        self.market = self.w3.eth.accounts[0]
+        self.local = self.w3.eth.chain_id == 31337
+        if self.local:
+            self.market = self.w3.eth.accounts[0]
+        else:
+            self._setup_public_chain()
         self.key = (deployment["token0"], deployment["token1"], 3000, 60, deployment["hook"])
         pool_id = Web3.keccak(self.w3.codec.encode(["address", "address", "uint24", "int24", "address"], self.key))
         # v4 StateLibrary: pool state lives at keccak256(poolId, POOLS_SLOT = 6); its low 160 bits are sqrtPriceX96.
@@ -89,6 +93,45 @@ class Chain:
             abi=[{"name": "extsload", "type": "function", "stateMutability": "view",
                   "inputs": [{"name": "slot", "type": "bytes32"}], "outputs": [{"name": "", "type": "bytes32"}]}],
         )
+
+    def _setup_public_chain(self) -> None:
+        """On a public chain (testnet) nothing is unlocked: the market/keeper and "your agent" use TESTNET_PRIVATE_KEY,
+        and each other contestant gets its own small wallet (keys kept in git-ignored agent/.testnet-keys.json),
+        funded with a little of the market wallet's ETH for gas and the entry stake."""
+        from eth_account import Account
+        from web3.middleware import SignAndSendRawMiddlewareBuilder
+
+        key = os.environ.get("TESTNET_PRIVATE_KEY")
+        if not key:
+            sys.exit("TESTNET_PRIVATE_KEY is not set in .env")
+        market = Account.from_key(key)
+        path = os.path.join(ROOT, "agent", ".testnet-keys.json")
+        keys = json.load(open(path)) if os.path.exists(path) else {}
+        for name in ("ai", "ai2", "volbot", "tight"):
+            keys.setdefault(name, Account.create().key.hex())
+        with open(path, "w") as f:
+            json.dump(keys, f)
+        os.chmod(path, 0o600)
+        accounts = [market] + [Account.from_key(k) for k in keys.values()]
+        self.w3.middleware_onion.inject(SignAndSendRawMiddlewareBuilder.build(accounts), layer=0)
+        self.market = market.address
+        for name, k in keys.items():
+            ACCOUNTS[name] = Account.from_key(k).address
+        ACCOUNTS["guest"] = market.address  # "your agent": your own wallet, registered from the website
+
+    def fund_contestants(self, names, stake: int) -> None:
+        """Public chain: top up each contestant wallet so it can pay the entry stake and its gas."""
+        if self.local:
+            return
+        need = stake + Web3.to_wei(0.0002, "ether")
+        for name in names:
+            addr = ACCOUNTS[name]
+            if addr == self.market:
+                continue
+            bal = self.w3.eth.get_balance(addr)
+            if bal < need:
+                tx = self.w3.eth.send_transaction({"from": self.market, "to": addr, "value": need - bal})
+                self.w3.eth.wait_for_transaction_receipt(tx)
 
     def registry(self, address: str | None = None):
         address = address or self.bonds.functions.registry().call()
@@ -128,8 +171,13 @@ class Chain:
 
     def next_epoch(self) -> None:
         start = self.hook.functions.epochStart(self.epoch() + 1).call()
-        self.w3.provider.make_request("evm_increaseTime", [max(1, start - self.now())])
-        self.w3.provider.make_request("evm_mine", [])
+        if self.local:  # local chain: fast-forward
+            self.w3.provider.make_request("evm_increaseTime", [max(1, start - self.now())])
+            self.w3.provider.make_request("evm_mine", [])
+            return
+        # Public chain: time can't be skipped, so wait for the next epoch to begin.
+        while self.now() < start + 2:
+            time.sleep(min(15, max(1, start + 2 - self.now())))
 
     def deploy_next_season(self, previous, start_epoch: int):
         """Deploy a registry for the next season with the same rules, starting at `start_epoch`."""
@@ -195,6 +243,7 @@ class Runner:
         if chain.epoch() >= start_epoch:
             sys.exit("registration is closed: the season already started. Redeploy (restart anvil, run Deploy.s.sol).")
         stake = r.ENTRY_STAKE().call()
+        chain.fund_contestants(self.contestants, stake)
         for name in self.contestants:
             if not r.isContestant(ACCOUNTS[name]).call():
                 chain.send(r.register(), ACCOUNTS[name], stake)
@@ -202,6 +251,11 @@ class Runner:
             print(f"registration open for {self.args.registration_wait}s: anyone can register on the website "
                   f"({r.contestantCount().call()}/{r.SLOTS().call()} slots taken)")
             time.sleep(self.args.registration_wait)
+        if not chain.local and chain.epoch() < start_epoch - 1:
+            print(f"public chain: registration stays open until epoch {start_epoch}; waiting in real time "
+                  f"(now epoch {chain.epoch()}). Register your wallet on the website to play as 'your agent'.")
+        while chain.epoch() < start_epoch - 1:
+            chain.next_epoch()
         if r.isContestant(ACCOUNTS["guest"]).call() and "guest" not in self.contestants:
             self.contestants["guest"] = self.guest
             self.history["guest"] = []
@@ -210,8 +264,6 @@ class Runner:
         self.write({"type": "season", "season": season, "registry": reg.address, "start_epoch": start_epoch})
 
         pending: dict[str, dict[int, tuple]] = {n: {} for n in self.contestants}
-        while chain.epoch() < start_epoch - 1:
-            chain.next_epoch()
         last_epoch = start_epoch + days * epochs_per_day - 1
         while True:
             cur = chain.epoch()
@@ -393,8 +445,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=None,
                     help="market seed for --synthetic/--demo prices (default: a new random one each run, printed so any "
                          "run can be replayed exactly)")
-    ap.add_argument("--rpc", default="http://127.0.0.1:8545")
-    ap.add_argument("--deployment", default=os.path.join(ROOT, "deployments", "31337.json"))
+    ap.add_argument("--rpc", default="http://127.0.0.1:8545", help="e.g. https://sepolia.unichain.org for testnet")
+    ap.add_argument("--deployment", default=None, help="default: deployments/<chain id>.json")
     ap.add_argument("--log", default=os.path.join(ROOT, "agent", "logs", "live.jsonl"))
     args = ap.parse_args()
     load_dotenv(os.path.join(ROOT, ".env"))
@@ -403,6 +455,9 @@ def main() -> None:
         args.registration_wait = 90 if args.demo else 0
     names = (args.contestants or ("ai,ai2,volbot,tight" if args.demo else "ai,volbot")).split(",")
 
+    if args.deployment is None:
+        chain_id = Web3(Web3.HTTPProvider(args.rpc)).eth.chain_id
+        args.deployment = os.path.join(ROOT, "deployments", f"{chain_id}.json")
     with open(args.deployment) as f:
         chain = Chain(args.rpc, json.load(f))
     reg = chain.registry()

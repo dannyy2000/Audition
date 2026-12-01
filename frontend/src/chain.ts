@@ -1,5 +1,5 @@
 import { createPublicClient, http, type Address, type PublicClient } from "viem";
-import { foundry } from "viem/chains";
+import { foundry, unichainSepolia } from "viem/chains";
 import abis from "./abis.json";
 
 // Addresses come from ../deployments/<chainId>.json, written by script/Deploy.s.sol.
@@ -18,6 +18,7 @@ export type Deployment = {
   vault: Address;
   registry: Address;
   bondManager: Address;
+  deployBlock?: number;
 };
 
 const CHAIN_ID = Number(import.meta.env.VITE_CHAIN_ID ?? 31337);
@@ -28,7 +29,7 @@ export const deployment: Deployment | undefined = Object.entries(deployments).fi
 )?.[1];
 
 export const client: PublicClient = createPublicClient({
-  chain: { ...foundry, id: CHAIN_ID },
+  chain: CHAIN_ID === unichainSepolia.id ? unichainSepolia : { ...foundry, id: CHAIN_ID },
   transport: http(RPC_URL),
 }) as PublicClient;
 
@@ -40,6 +41,8 @@ export const LABELS: Record<string, { name: string; kind: Kind }> = {
   "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc": { name: "Volatility bot", kind: "bot" },
   "0x90f79bf6eb2c4f870365e785982e1f101e93b906": { name: "Tight bot", kind: "tight" },
   "0x15d34aaf54267db7d7c367839aaf71a00a2c6a65": { name: "Your agent", kind: "guest" },
+  // Testnet: the builder's wallet plays as "your agent" when registered from the website.
+  "0x58a8d815ee6d1ddd027341650139b21c3258172b": { name: "Your agent", kind: "guest" },
 };
 export const isAI = (k: Kind) => k === "ai" || k === "ai2";
 
@@ -232,7 +235,7 @@ type Log = { args: Record<string, unknown>; transactionHash: string; blockNumber
 /** Promotions, bonds, vault moves, settlements and new seasons, in on-chain order. */
 async function loadLifecycle(d: Deployment): Promise<LifecycleEvent[]> {
   const ev = (address: Address | undefined, abi: unknown, eventName: string) =>
-    client.getContractEvents({ address, abi: abi as never, eventName, fromBlock: 0n } as never) as Promise<Log[]>;
+    client.getContractEvents({ address, abi: abi as never, eventName, fromBlock: BigInt(deployment?.deployBlock ?? 0) } as never) as Promise<Log[]>;
   const [seasons, promoted, bonds, rebalances, settles, removed] = await Promise.all([
     ev(d.bondManager, abis.BondManager, "SeasonStarted"),
     ev(undefined, abis.ContestRegistry, "Promoted"),
@@ -311,8 +314,8 @@ async function loadLifecycle(d: Deployment): Promise<LifecycleEvent[]> {
 async function loadReveals(d: Deployment, reg: Address): Promise<Reveal[]> {
   const abi = abis.ContestRegistry as never;
   const [revealed, scored] = await Promise.all([
-    client.getContractEvents({ address: reg, abi, eventName: "Revealed", fromBlock: 0n }),
-    client.getContractEvents({ address: reg, abi, eventName: "EpochScored", fromBlock: 0n }),
+    client.getContractEvents({ address: reg, abi, eventName: "Revealed", fromBlock: BigInt(deployment?.deployBlock ?? 0) }),
+    client.getContractEvents({ address: reg, abi, eventName: "EpochScored", fromBlock: BigInt(deployment?.deployBlock ?? 0) }),
   ]);
   const incumbent = new Map<number, number>();
   for (const e of scored as { args: { epoch: bigint; incumbentReturnWad: bigint } }[]) {

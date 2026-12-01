@@ -73,11 +73,12 @@ contract Deploy is Script {
         _write(d, epochLength);
     }
 
-    /// PoolManager and tokens: deployed fresh on a local chain, read from env elsewhere.
+    /// PoolManager: deployed fresh on a local chain, or the chain's real v4 PoolManager (POOL_MANAGER). Tokens: test
+    /// tokens (freely mintable) and a swap router are deployed unless TOKEN0 and TOKEN1 are given.
     function _base(Deployed memory d, address deployer) internal {
         d.poolManager = vm.envOr("POOL_MANAGER", address(0));
-        if (d.poolManager == address(0)) {
-            d.poolManager = address(new PoolManager(deployer));
+        if (d.poolManager == address(0)) d.poolManager = address(new PoolManager(deployer));
+        if (vm.envOr("TOKEN0", address(0)) == address(0)) {
             MockERC20 a = new MockERC20("Test Token A", "TKA", 18);
             MockERC20 b = new MockERC20("Test Token B", "TKB", 18);
             (MockERC20 t0, MockERC20 t1) = address(a) < address(b) ? (a, b) : (b, a);
@@ -125,10 +126,10 @@ contract Deploy is Script {
             d.hook,
             ContestRegistry.Config({
                 slots: slots,
-                startEpoch: 1,
+                startEpoch: vm.envOr("START_EPOCH", uint256(1)), // later on a public chain: time to register
                 epochsPerDay: 24,
                 capital: 1e18,
-                entryStake: 0.01 ether,
+                entryStake: vm.envOr("ENTRY_STAKE", uint256(0.01 ether)),
                 minWidth: minWidth,
                 liquidityCapWad: 0.5e18,
                 minDailySdWad: vm.envOr("MIN_DAILY_SD_WAD", uint256(0.005e18)), // 0.5%/day, from R2 on real prices
@@ -142,6 +143,8 @@ contract Deploy is Script {
             Settlement.Params({zWad: 2.33e18, kWad: 1.28e18, bMinWad: 0.02e18, feeWad: 0.2e18});
         // Settlement period: 7 days by default; the demo settles daily (DEMO=1 sets VAULT_PERIOD_DAYS=1 unless given).
         uint256 periodDays = vm.envOr("VAULT_PERIOD_DAYS", vm.envOr("DEMO", false) ? uint256(1) : uint256(7));
+        // A settlement period is `periodDays` season days; with short epochs (EPOCH_LENGTH) a season day is shorter.
+        uint256 periodSeconds = periodDays * 24 * uint256(epochLength);
         d.bonds = new BondManager(d.registry, IERC20(d.token1), params, periodDays, 3 days);
 
         d.vault = new AuditionVault(
@@ -153,7 +156,7 @@ contract Deploy is Script {
                 maxTwapDeviation: 200,
                 twapWindow: 1800,
                 maxRebalancesPerDay: 24,
-                period: uint32(periodDays * 1 days)
+                period: uint32(periodSeconds)
             })
         );
         d.hook.setVault(address(d.vault));
@@ -188,6 +191,7 @@ contract Deploy is Script {
         string memory o = "deployment";
         vm.serializeUint(o, "chainId", block.chainid);
         vm.serializeUint(o, "epochLength", epochLength);
+        vm.serializeUint(o, "deployBlock", block.number);
         vm.serializeAddress(o, "poolManager", d.poolManager);
         vm.serializeAddress(o, "token0", d.token0);
         vm.serializeAddress(o, "token1", d.token1);
