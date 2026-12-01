@@ -40,11 +40,20 @@ type Eip1193 = {
   providers?: Eip1193[];
 };
 
-/** The browser wallet: MetaMask if several wallet extensions are installed. */
-function browserWallet(): Eip1193 | undefined {
+/** The browser wallet, preferring MetaMask when several wallet extensions are installed. Uses EIP-6963 (each
+ * wallet announces itself by name), because extensions like the Uniswap wallet also claim `window.ethereum`. */
+async function browserWallet(): Promise<Eip1193 | undefined> {
+  type Announce = { info: { rdns: string; name: string }; provider: Eip1193 };
+  const found: Announce[] = [];
+  const onAnnounce = (e: Event) => found.push((e as CustomEvent<Announce>).detail);
+  window.addEventListener("eip6963:announceProvider", onAnnounce);
+  window.dispatchEvent(new Event("eip6963:requestProvider"));
+  await new Promise((r) => setTimeout(r, 400));
+  window.removeEventListener("eip6963:announceProvider", onAnnounce);
+  const metamask = found.find((w) => w.info.rdns === "io.metamask" || /metamask/i.test(w.info.name));
+  if (metamask) return metamask.provider;
   const eth = (window as unknown as { ethereum?: Eip1193 }).ethereum;
-  if (!eth) return undefined;
-  return eth.providers?.find((p) => p.isMetaMask) ?? eth;
+  return eth?.providers?.find((p) => p.isMetaMask) ?? found[0]?.provider ?? eth;
 }
 
 /** Turn wallet errors into something a person can act on. */
@@ -57,7 +66,7 @@ function walletError(e: unknown): Error {
 }
 
 export async function injectedWallet(): Promise<Wallet> {
-  const eth = browserWallet();
+  const eth = await browserWallet();
   if (!eth) throw new Error("No browser wallet found. Install MetaMask in this browser (or use the demo account on a local chain).");
   try {
     const [address] = (await eth.request({ method: "eth_requestAccounts" })) as Address[];
