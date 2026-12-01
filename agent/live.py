@@ -342,8 +342,11 @@ class Runner:
                 r.closeDay().call({"from": self.chain.market})
             except REVERTS:
                 return
-            self.chain.send(r.closeDay(), self.chain.market)
-            day = r.daysClosed().call()
+            day = r.daysClosed().call() + 1  # read before sending: a public RPC may lag just after a write
+            try:
+                self.chain.send(r.closeDay(), self.chain.market)
+            except (RuntimeError, *REVERTS):
+                return  # a lagging node said the day could close but it can't yet: try again next epoch
             line = []
             for name in self.contestants:
                 d = r.dailyScoreWad(ACCOUNTS[name], day - 1).call() / WAD
