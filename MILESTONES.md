@@ -64,7 +64,7 @@ The part no other UHI11 entry has: zero-capital ghost auditions with a luck-corr
 | Demo with the live AI (Mon 30, model asked once per simulated day): **the AI won season 1** (t = 5.16 vs tight 5.14, volatility bot 4.63; bar 4.53), bonded 40.2 and managed the vault (24 moves); in the volatile season 2 it was slashed 29.1 + 11.1 = its whole bond, removed, vault back to passive; nobody else qualified. 10/12 model answers, 2 labelled fallbacks | ✅ |
 | E5 attack table (wash trading, end-of-period price push, lagged copy) | ⬜ |
 | E6: every README claim mapped to a test | ⬜ |
-| README trimmed to what is built; "Known limitations" section; partner integrations line | ⬜ |
+| README matched to the code (Tue Dec 1, from the claim-by-claim audit): status, components, lifecycle and diagram, manager guardrails, §4 stress test and risk floor, §5 capacity and empty-bond removal, §6 threat table with a test named for every defended attack, R2 measured, §7 results column (E3 split into real prices vs simulated lifecycle; E2 not run), "Known limitations"; no "automatic" claims left. Partner integrations line still to do after the testnet deploy | ✅ |
 | Demo video (≤ 5 min, own voice) | ⬜ |
 
 **Cut order if time runs short:** E2 (overfit bot) → deposit queue (deposits only at settlement) → frontend v1 extras (keep leaderboard + AI log) → E5 extras beyond wash trading. **Never cut:** the AI agent, the luck-corrected promotion, unit tests, the frontend leaderboard.

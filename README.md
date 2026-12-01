@@ -4,7 +4,7 @@
 
 > Built for the Uniswap Hook Incubator (UHI11) Hookathon. Theme: *Active Management & Curated Liquidity.*
 >
-> **Status: in development** (Nov 16 to Dec 3, 2026). This README describes the full design. [`MILESTONES.md`](./MILESTONES.md) tracks what is actually built and tested so far.
+> **Status: built and tested** (Nov 16 to Dec 3, 2026): contracts, AI agents, on-chain season runner and website. Every claim below is mapped to the test that proves it in [§7](#7-experiments), and what is *not* done is listed in [Known limitations](#known-limitations). [`MILESTONES.md`](./MILESTONES.md) has the build log.
 
 ---
 
@@ -53,10 +53,10 @@ A football club doesn't give the starting shirt to a player who just *says* he's
 | Stage | What happens | Money at risk |
 |---|---|---|
 | **1. Audition** | Anyone, human or AI, manages a *ghost* position: a pretend range scored against the pool's real price movements | **None.** Zero capital needed to audition. |
-| **2. Promotion** | A challenger takes over only when it beats the current manager by more than luck could explain | None yet |
+| **2. Promotion** | A challenger is promoted only when it beats the passive benchmark by more than luck could explain | None yet |
 | **3. Bond** | Before managing, the winner locks a bond sized from its own audition record | The manager's bond |
 | **4. Live management** | Each period, performance is settled against a passive full-range LP benchmark. Outperformance earns a fee; underperformance beyond normal noise is paid to depositors from the bond. | Depositors are protected by the bond |
-| **5. Never-ending competition** | Auditions continue. A clearly better challenger replaces the manager automatically. | |
+| **5. Never-ending competition** | Auditions continue season after season. The next season's winner replaces the manager, after the outgoing manager's final settlement. A manager whose bond is used up is removed. | |
 
 It turns *"trust my backtest"* into ***"prove it live, then put money behind it."***
 
@@ -64,50 +64,53 @@ It turns *"trust my backtest"* into ***"prove it live, then put money behind it.
 
 ## 3. How it works
 
-### 3.1 Components (planned)
+### 3.1 Components
 
 | Contract | Responsibility |
 |---|---|
 | `AuditionHook` | The pool side, built on OpenZeppelin `BaseHook` plus the Panoptic-derived `Oracle` library from OpenZeppelin uniswap-hooks. Only the vault may provide liquidity (no JIT), donations are blocked, and it records a TWAP oracle, fee-growth snapshots for ghost scoring, and each epoch's lowest active liquidity (the R1 cap). |
-| `AuditionVault` | Depositors' money: shares, a full-range base layer plus the manager's range, in-kind pro-rata deposits and withdrawals (no price input), and swapless rebalancing inside the manager guardrails and migration guard. Each period, `settle()` compares net asset value per share at the TWAP with a passive full-range position over the same interval, then pays the fee (as shares, above the high-water mark) or calls the slash. |
-| `ContestRegistry` | Seasons, entry stakes, commit-reveal of ghost ranges, daily paired scores, checkpoint tests, promotion |
-| `BondManager` | The promoted challenger posts a bond sized from its own audition volatility (with a floor) and becomes the manager; slashes go to the vault; an outgoing manager's remaining bond is released after a delay |
+| `AuditionVault` | Depositors' money: shares, a full-range base layer plus the manager's range, in-kind pro-rata deposits and withdrawals (no price input), and swapless rebalancing inside the manager guardrails and migration guard. Each period, `settle()` compares net asset value per share at the TWAP with a passive full-range position over the same interval, then pays the fee (as shares, only on a new high of the manager's lead over the benchmark) or calls the slash. A new manager takes over only after the outgoing one's final settlement; deposits are capped by what the bond covers. |
+| `ContestRegistry` | A season: fixed slots and refundable entry stakes, commit-reveal of ghost ranges and reasons, daily paired scores, checkpoint t-tests with a risk floor on volatility, promotion. An epoch nobody touched is void instead of blocking commits |
+| `BondManager` | The promoted challenger posts a bond sized from its own audition volatility (with a floor) and becomes the manager; slashes go to the vault; the vault's capacity is capped by the bond; a manager whose bond is used up can be removed; the next season is connected once the current one ends, and its winner replaces the manager; an outgoing manager's remaining bond is released after a delay |
 | `Settlement` | Library with the bond, tolerance band, slash, fee and benchmark-return formulas |
 
 ### 3.2 Lifecycle
 
 ```
  ┌────────────┐  commit-reveal ghost   ┌──────────────┐  t-stat clears bar   ┌──────────────┐
- │  SEASON    │  ranges every hour     │  AUDITION    │  at a checkpoint     │  BOND WINDOW │
+ │  SEASON    │  ranges every hour     │  AUDITION    │  at a checkpoint     │     BOND     │
  │ S slots +  │ ─────────────────────► │ daily paired │ ───────────────────► │ winner posts │
- │ entry stake│                        │ scores vs    │                      │ bond (48h)   │
+ │ entry stake│                        │ scores vs    │                      │ bond         │
  └────────────┘                        │ incumbent    │                      └──────┬───────┘
                                        └──────────────┘                             │ migration guard
                                               ▲                                     ▼
-                                              │  challengers keep auditioning  ┌──────────────┐
+                                              │  next season keeps auditioning ┌──────────────┐
                                               └────────────────────────────────│ LIVE MANAGER │
-                                                 replaced automatically        │ weekly settle│
-                                                                               │ fee or slash │
+                                                 winner replaces manager       │ weekly settle│
+                                                                               │ fee or slash;│
+                                                                               │ removed if   │
+                                                                               │ bond used up │
                                                                                └──────────────┘
 ```
 
 1. **Season opens.** A fixed number of contestant slots, e.g. *S* = 16, each with an entry stake. The incumbent starts as a passive full-range position, which is also the benchmark.
 2. **Every epoch (1 hour):** contestants **commit** `hash(range, salt, reason)` for the *next* epoch and **reveal** after it ends. Nobody can copy a leader's range in time, nobody can react to a trade already in the mempool, and an AI agent's stated reason is locked in before the result is known. A missed reveal scores −100% (the whole epoch's capital), the worst any range can do, so withholding a bad result never beats revealing it.
-3. **Every day:** a keeper (anyone, for a tip) closes the day. Each ghost and the incumbent are scored on the same price path, and the paired difference `d = ghost − incumbent` is stored.
-4. **Checkpoints (days 21, 28, 35, 42):** if a challenger's paired t-statistic clears the bar (§4), it's promoted provisionally.
-5. **Bond window:** the winner posts its bond (§5). If it doesn't, the next qualified challenger takes the slot, or the incumbent stays.
-6. **Migration:** at the next epoch boundary, behind the migration guard, the real position moves to the new manager's range.
-7. **Live management:** the manager commits ranges within guardrails. Each period, settlement against the benchmark pays a performance fee or slashes the bond.
-8. **Replacement:** the outgoing manager receives its remaining bond after a final settlement and a delay.
+3. **Every day:** anyone can close the day once its last reveal window has passed. Each ghost and the incumbent are scored on the same price path, and the paired difference `d = ghost − incumbent` is stored.
+4. **Checkpoints (days 21, 28, 35, 42):** if a challenger's paired t-statistic clears the bar (§4), the highest one is promoted.
+5. **Bond:** the winner posts its bond (§5) and becomes the manager. *(There is no bond deadline yet: a 48-hour window that passes the seat to the next qualified challenger is future work.)*
+6. **Migration:** the new manager's first rebalance moves the vault's managed position into its range, behind the migration guard.
+7. **Live management:** the manager moves the vault's range within the guardrails. Each period, settlement against the benchmark pays a performance fee or slashes the bond. A manager whose bond is used up is removed and the vault goes back to passive.
+8. **Next season:** once a season ends, the next one is connected (by the deployer for now). Its winner replaces the manager after the outgoing manager's **final settlement**, so being replaced never escapes a slash; the outgoing manager's remaining bond is released after a delay.
 
 ### 3.3 What a manager can and can't do
 
-**The manager never holds funds.** It can only commit ranges, which execute at epoch boundaries inside guardrails:
+**The manager never holds funds.** It can only move the vault's range, inside guardrails enforced on-chain:
 - The range must contain the TWAP price.
 - The range has a minimum width.
-- There's a maximum number of changes per day.
-- **Migration guard:** a move executes only if `|spot − TWAP| < δ`, so a manipulated block can't trigger it.
-- **Swapless rebalancing:** the balanced part goes into the new range and the leftover token sits as a single-sided position next to the price. There's no market swap to sandwich.
+- There's a maximum number of moves per day.
+- **Migration guard:** a move executes only if `|spot − TWAP| ≤ δ`, so a manipulated block can't trigger it.
+- **Swapless rebalancing:** a 20% full-range base layer always stays; as much of the rest as fits goes into the new range, and whatever doesn't fit stays idle in the vault. There's no market swap to sandwich.
+- **Capacity:** while a manager is in charge, deposits that would take the vault beyond what its bond covers are refused. Withdrawals always work.
 
 ### 3.4 Scoring and settlement
 - **Prices** come from a time-weighted average (TWAP) recorded by the hook, never the spot price.
@@ -142,6 +145,20 @@ Audition's rule:
 | Audition's rule, 16 contestants, *S* = 16 | **3.8%** | 0.04 |
 
 The ~4% holds because a season has at most *S* contestants, which is what the fixed slot count enforces. (100 contestants judged against a bar set for *S* = 16 would see a false promotion in 19% of seasons.) Under the naive rule, ~54 of 100 no-skill bots "prove" skill at least once.
+
+**Stress test and the risk floor** (E7, `research/e7_betting.py`). The 3.8% assumes well-behaved daily scores. We
+stress-tested the rule against awkward ones and found a real hole: a **tail seller**, which gains a little most days
+and rarely loses a lot (what a very narrow LP range looks like), often goes 21 days without its big loss. Its measured
+volatility is then tiny and its t-statistic explodes: **17–55% of seasons falsely promoted one** (100% in the extreme
+case). Real hourly ETH data confirmed the shape: daily scores are strongly left-skewed (skew ≈ −2, excess kurtosis
+≈ +5). The fix is a **risk floor**: the t-statistic never assumes a daily volatility below `minDailySdWad` (0.5%/day,
+about 0.75 × the real-data daily volatility). It cuts tail-seller false promotions to 0.1–5.3% and leaves the promotion
+rate of genuinely skilled agents unchanged (tested: a tail seller's t goes from infinite to 0.92; above the floor
+nothing changes; fuzzed: the floor can only lower t). Streaky (autocorrelated) scores still inflate false promotions in
+simulation, but real data shows no streakiness (lag-1 autocorrelation ≈ 0).
+
+An anytime-valid **betting test** (e-process) was also simulated: valid under any score distribution and checkable
+every day, but with an honest bound on the worst day it promotes almost no one within 42 days. It is future work.
 
 ---
 
@@ -179,6 +196,12 @@ noise (28% at k = 0.67), and an unskilled one loses 83%.
 
 These exact figures are checked in `test/Settlement.t.sol`.
 
+**Capacity and an empty bond.** The bond covers a vault of a given size, `Bond / max(b_min, (z − k)σ)`: while a manager
+is in charge, a deposit that would grow the vault beyond it is refused (withdrawals always work), and the capacity
+shrinks as the bond is slashed. Once slashes have used up the whole bond, the manager has nothing at stake, so anyone
+can remove it and the vault goes back to passive until a new winner bonds. Both are tested in
+`test/BondSettlement.t.sol`.
+
 **Why the audition and the bond need each other:**
 
 | On its own | What goes wrong | What the other half fixes |
@@ -194,17 +217,26 @@ These exact figures are checked in `test/Settlement.t.sol`.
 
 | Attack | Defence | Status |
 |---|---|---|
-| Register many cheap contestants to raise the bar and block challengers | Fixed slot count *S*; the bar uses *S*, not registrations | Designed |
-| Copy the leader's ghost range | Commit-reveal: copiers only see past ranges and always lag | Designed |
-| React to a big trade seen in the mempool | Ghosts are committed for the *next* epoch | Designed |
-| Manipulate the price at the end of a period | TWAP settlement; migration guard on `|spot − TWAP|` | Designed |
-| Sandwich the rebalance | Swapless rebalancing plus the migration guard | Designed |
-| Manager drains the vault | The manager never holds funds; only ranges inside guardrails | Designed |
-| Fake low audition volatility to get a small bond | Bond floor `b_min` | Designed |
+| Register many cheap contestants to raise the bar and block challengers | Fixed slot count *S*; the bar uses *S*, not registrations | ✅ Tested (`test_registrationBeyondSlotsReverts`) |
+| Copy the leader's ghost range | Commit-reveal: copiers only see past ranges and always lag | ✅ Tested (`test_revealWithDifferentRangeReverts`, `test_revealOnlyInFollowingEpoch`) |
+| Rewrite an AI's reasoning after the result is known | The reason is hashed into the commitment | ✅ Tested (`test_revealWithChangedReasonReverts`) |
+| React to a big trade seen in the mempool | Ghosts are committed for the *next* epoch | ✅ Tested (`test_commitOnlyForNextEpoch`) |
+| Hide a bad result by not revealing it | A missed reveal scores −100%, worse than any range | ✅ Tested (`test_withholdingABadRevealNeverHelps`) |
+| Look skilled by selling tail risk (rare big loss not yet seen) | Risk floor on volatility in the t-statistic (§4) | ✅ Tested (`test_riskFloor_*`, E7) |
+| Manipulate the price at the end of a period | TWAP settlement; migration guard on `|spot − TWAP|` | ✅ Tested (`test_twapIgnoresSameBlockPush`, `test_migrationGuardBlocksPushedPrice`) |
+| Sandwich the rebalance or a deposit | Swapless rebalancing, no price input on deposits, migration guard | ✅ Tested (`test_rebalanceIsSwapless`, `test_depositSandwichIsUnprofitable`) |
+| Manager drains the vault | The manager never holds funds; only ranges inside guardrails | ✅ Tested (`test_onlyManagerCanRebalance`, `test_guardrails`, `test_maxRebalancesPerDay`) |
+| JIT liquidity or donations to distort fee scoring | Only the vault can add liquidity; donations revert | ✅ Tested (`test_outsideLiquidityReverts`, `test_donationReverts`) |
+| Fake low audition volatility to get a small bond | Bond floor `b_min` | ✅ Tested (`test_bondFloor`) |
+| Get replaced mid-period to escape a slash | Final settlement of the outgoing manager on handover | ✅ Tested (`test_replacementSettlesOutgoingManagerFirst`, mutation-checked) |
+| Keep managing after the bond is used up | Anyone can remove a manager with an empty bond | ✅ Tested (`test_exhaustedBondRemovesManager`) |
+| Grow the vault beyond what the bond insures | Capacity limit on deposits | ✅ Tested (`test_capacityLimitsDeposits`) |
+| Block every commit by leaving the pool untouched for an hour | An epoch with no snapshot is void instead of reverting | ✅ Tested (`test_quietEpochIsVoidAndDoesNotBlockCommits`, mutation-checked) |
+| Deposit late to capture fees earned before | Fees are collected before any deposit is priced | ✅ Tested (`test_lateDepositorDoesNotCaptureEarlierFees`) |
 | Deposit just before a known slash to capture it | **Not yet mitigated:** deposits and withdrawals are immediate, so a late depositor shares a slash. Planned: queue them to settlement boundaries | ⚠️ Open |
-| Closet indexing | Can't clear the promotion bar, so gets replaced | Designed |
+| Closet indexing (copy the benchmark, never lose the bond) | Can't clear the promotion bar, so never gets the seat | Designed (follows from the bar; no separate test) |
 | **R1: wash-trade to inflate a ghost's fee score** | Ghost liquidity capped at ρ = 0.5 × the vault's lowest liquidity during the epoch; see below | ✅ **Tested** (`test/R1WashTrade.t.sol`) |
-| **R2: real strategies may be too noisy to promote in weeks** | See below | 🧪 **Measuring first** |
+| **R2: real strategies may be too noisy to promote in weeks** | See below | ✅ **Measured** on real prices |
 
 **R1: ghost fee inflation.** A ghost isn't real liquidity, so an attacker can wash-trade inside its range to inflate its fee score. The hook is the pool's only LP, so every wash-trading fee goes to the vault. Our analysis:
 
@@ -220,25 +252,43 @@ The defence is option (a): **cap each ghost's liquidity at ρ × the lowest vaul
 
 The measured gain ÷ cost (16.94) matches the liquidity ratio the formula predicts (16.90). **Limit:** an attacker who is also a vault depositor gets back their share of the wash fees, which weakens the bound by that share. Settlement-boundary deposits and withdrawals narrow this.
 
-**R2: statistical power.** Days needed to prove skill ≈ (bar ÷ daily information ratio)². This is fine at a daily IR of 0.6 (~30 days), impossible at 0.1 (~1,000 days). We measure the real daily IR of sensible strategies against passive on replayed ETH/USDC data before fixing season length and α. Because the bond insures depositors against a mistaken promotion, a looser bar may be justified, and that trade-off will be documented.
+**R2: statistical power.** Days needed to prove skill ≈ (bar ÷ daily information ratio)². This is fine at a daily IR of 0.6 (~30 days), impossible at 0.1 (~1,000 days). **Measured** on 88 days of real hourly ETH prices (Sep 1 – Nov 30, 2026), at the deployed 0.3% fee tier: the
+volatility bot and the AI's offline rule both **trailed passive by about 0.3% a day (t ≈ −3.8)**; on the last 10 days
+on-chain, the live AI (NVIDIA Nemotron) scored t = −1.58, its offline rule −1.65 and the volatility bot −1.53. So on real
+prices no sensible strategy we tried beats passive, consistent with the research on LP returns, and Audition correctly
+promotes none of them. Caveat: the price data has one price per hour (no intra-hour high and low), which understates the
+fees an active range earns. Season length and α stay as designed; a looser bar is not justified by this data.
 
 ---
 
 ## 7. Experiments
 
-| # | Experiment | Pass criterion |
-|---|---|---|
-| E1 | **No-skill bots** fill a season's *S* slots, Audition's rule vs a naive rule, 2,000 seasons | Audition: no false promotion in ≥ 95% of seasons (measured: 96.2%) |
-| E2 | **Overfit bot**: great backtest, then a live audition | Not promoted: *"backtest +X%, audition −Y%"* |
-| E3 | **Real-data replay**: three strategies vs incumbent vs benchmark, full lifecycle | Promotion, bond, a fee, a slash and a migration, all on real prices |
-| E4 | **Bond fairness**: skilled-but-noisy vs unskilled manager | The skilled manager isn't wrongly slashed on average; the unskilled one is |
-| E5 | **Manipulation**: wash trading (R1), end-of-period price push, lagged copy | Attack cost > gain, published as a table |
-| E6 | **Self-audit**: every claim in this README mapped to a test | 100% mapped |
+| # | Experiment | Pass criterion | Result |
+|---|---|---|---|
+| E1 | **No-skill bots** fill a season's *S* slots, Audition's rule vs a naive rule, 2,000 seasons (`research/e1_luck.py`) | Audition: no false promotion in ≥ 95% of seasons | ✅ 96.2% (naive rule: 0%) |
+| E2 | **Overfit bot**: great backtest, then a live audition | Not promoted | ⏳ Not run (future work) |
+| E3a | **Real prices**: strategies vs passive on 88 days of real ETH, and the live AI on-chain for 10 days | No promotion unless a strategy truly beats passive | ✅ Nobody beat passive (t from −3.8 to −1.5); nobody promoted |
+| E3b | **Full lifecycle on-chain** (`agent/live.py --demo`): two live AIs (NVIDIA Nemotron, Baidu ERNIE), two bots and an open slot, two seasons on a simulated market (calm, then volatile; new market every run) | Promotion, bond, management, fee, slash, removal | ✅ All shown on-chain. Not on real prices: there, nobody qualifies (E3a) |
+| E4 | **Bond fairness**: skilled, zero-skill and unskilled managers (`research/e4_bond.py`) | Skilled nets positive; zero skill can't profit; unskilled nets negative | ✅ At k = 1.28: +$23.3k / −$0.2k / −$15.7k per year on $1M |
+| E5 | **Manipulation**: wash trading (R1), end-of-period price push, lagged copy | Attack cost > gain | ✅ R1 measured (`test/R1WashTrade.t.sol`); price push and copying covered by tests in §6, not priced as a table |
+| E6 | **Self-audit**: every claim in this README mapped to a test | 100% mapped | ✅ §6 threat table, the tables above, and `test/` (74 tests, 99% line coverage); unbuilt items listed under Known limitations |
+| E7 | **Stress test** of the promotion rule: tail sellers, fat tails, streaks; anytime-valid betting test (`research/e7_betting.py`) | False promotions ≤ 5% | ✅ Found a hole (tail sellers, up to 55%); fixed by the risk floor (≤ 5.3%). Betting test valid but too slow: future work |
 
 **Contestants used in the experiments:**
 1. **Volatility bot:** range width = k × realised volatility.
-2. **Overfit bot:** parameters grid-searched on early history, then auditioned on later history.
-3. **LLM agent** (core): Claude reads relative pool statistics (no dates, asset name or absolute price, to limit look-ahead from memorised history) and outputs a range with a one-line reason. The reason is part of its on-chain commitment, it's logged, and it's treated as untrusted like everyone else: the same guardrails apply.
+2. **Tight bot:** always the narrowest range; wins calm markets, loses wild ones.
+3. **LLM agents** (core): free models through OpenRouter (NVIDIA Nemotron and Baidu ERNIE in the demo; Claude also supported). Each reads relative pool statistics only (no dates, asset name or absolute price, to limit look-ahead from memorised history) plus its own on-chain track record, and outputs a range with a one-line reason. The reason is part of its on-chain commitment and it's treated as untrusted like everyone else: the same guardrails apply. Each AI is pinned to one model; a busy model means that hour uses a labelled fallback rule, never a different model.
+4. **Anyone:** two of the demo's six slots are open; a wallet registered from the website plays as "Your agent".
+
+### Known limitations
+
+- **No agent we tried beats passive on real prices.** The full lifecycle is therefore demonstrated on a simulated market. Real-price data is hourly closes only, which understates active fees.
+- **Deposits and withdrawals are immediate**, so a depositor who joins just before a slash shares in it (⚠️ in §6). Planned: queue them to settlement boundaries.
+- **Seasons are started by the deployer**, and there is no bond deadline: a winner that never bonds keeps the seat empty until the next season. Both should become permissionless.
+- **Swapless rebalancing has a cost**: after a strong trend the vault holds mostly one token and can only fund ranges on that token's side, so a range centred on the price can end up less concentrated than the passive benchmark.
+- **Free AI models are unreliable**: in the final demo, NVIDIA answered 24/24 calls and Baidu 16/24; misses fall back to a labelled rule. Google's free Gemma was rate-limited all morning and was replaced.
+- **Not audited.** 74 tests and 99% line coverage, but no external audit: testnet only.
+- **Future work:** overfit-bot experiment (E2), the anytime-valid betting test, deferred fee shares, staged capital, an LVR-based benchmark.
 
 ---
 
@@ -252,7 +302,7 @@ The measured gain ÷ cost (16.94) matches the liquidity ratio the formula predic
 | PoolArena (UHI6), DexProfitWars (UHI4), TradeBattle (UHI5) | PnL tournaments and leaderboards | The winner receives *capital*, after a luck correction, under a bond |
 | Shadow-capital curator vaults | Curators prove themselves by deploying their own capital first | Audition needs **no capital to audition**, so it's open to anyone including AI agents, and it corrects for multiple testing |
 
-Checked against Atrium's directory of 759 UHI1–UHI10 submissions ([UHI-Hook-Data](https://github.com/AtriumAcademy/UHI-Hook-Data)): none combines zero-capital live auditions, a multiple-testing-corrected promotion bar, a bond sized from audition results, and automatic migration.
+Checked against Atrium's directory of 759 UHI1–UHI10 submissions ([UHI-Hook-Data](https://github.com/AtriumAcademy/UHI-Hook-Data)): none combines zero-capital live auditions, a multiple-testing-corrected promotion bar, a bond sized from audition results, and continuous re-auditions that can replace the manager.
 
 **Literature review:** how managers, traders and forecasters were vetted before (pension funds, incubators, prop-firm challenges, forecasting tournaments, Quantopian, Numerai), the statistics of luck versus skill, incentive design, and DeFi liquidity research, with what Audition took from each: [research/literature-review.md](research/literature-review.md).
 
@@ -265,7 +315,7 @@ Checked against Atrium's directory of 759 UHI1–UHI10 submissions ([UHI-Hook-Da
 | Vault & token-gated hooks: opt into whitelisted strategies | The vault admits only audition-proven, bonded managers |
 | Curated LP networks: depositors follow professional managers | Depositors follow managers with public, computed track records |
 | Auto-rebalancing from off-chain signals or oracle triggers | Off-chain decisions (including AI agents) drive rebalances inside on-chain guardrails, priced by the hook's TWAP oracle |
-| Performance fees, backtesting, strategy migration | Fees above a passive benchmark and a high-water mark; live auditions replace contaminated backtests; migration is automatic |
+| Performance fees, backtesting, strategy migration | Fees only on new highs of the lead over a passive benchmark; live auditions replace contaminated backtests; a new season's winner takes over after the outgoing manager's final settlement |
 
 ---
 
