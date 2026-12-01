@@ -254,7 +254,7 @@ class Runner:
         print(f"\n== season {season}: registry {reg.address}, {days} days, checkpoints "
               f"{[r.checkpointDays(i).call() for i in range(4)]}")
 
-        if chain.epoch() >= start_epoch:
+        if chain.epoch() >= start_epoch and not all(r.isContestant(ACCOUNTS[n]).call() for n in self.contestants):
             sys.exit("registration is closed: the season already started. Redeploy (restart anvil, run Deploy.s.sol).")
         stake = r.ENTRY_STAKE().call()
         chain.fund_contestants(self.contestants, stake)
@@ -289,7 +289,7 @@ class Runner:
                 self.commit(reg, cur, pending, rails)
             if cur <= last_epoch:
                 self.manage(cur)
-                for price in self.candles[LOOKBACK + cur].path()[1:]:
+                for price in self.candles[LOOKBACK + cur - self.base].path()[1:]:
                     chain.swap_to(self.pool_tick(price))
             self.maybe_settle()
             chain.next_epoch()
@@ -315,7 +315,7 @@ class Runner:
 
     def commit(self, reg, cur: int, pending, rails: Guardrails) -> None:
         r = reg.functions
-        view = market_view(self.candles, LOOKBACK + cur + 1, LOOKBACK)
+        view = market_view(self.candles, LOOKBACK + cur - self.base + 1, LOOKBACK)
         price_rel = tick_to_price(self.chain.tick())
         for name, agent in self.contestants.items():
             live_ai = isinstance(agent, AIRanger) and not agent.offline
@@ -482,14 +482,16 @@ def main() -> None:
     reg = chain.registry()
     r = reg.functions
     season_epochs = (args.days or r.SEASON_DAYS().call()) * r.EPOCHS_PER_DAY().call()
-    total = LOOKBACK + r.START_EPOCH().call() + seasons * (season_epochs + 6) + 8
+    # Simulated prices are indexed from the epoch the runner starts at (a resumed testnet season can be far along).
+    base = min(chain.epoch(), r.START_EPOCH().call())
+    total = LOOKBACK + max(0, r.START_EPOCH().call() - base) + (seasons + 1) * (season_epochs + args.start_delay + 8) + 8
     seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(3), "big")
     if args.data:
         candles = load_candles(args.data)[-total:]
     elif args.demo:
         # Season 1: a calm range-bound market. From season 2 the market turns much more volatile (still
         # range-bound): the strategy that won the calm regime may no longer be the best one.
-        split = LOOKBACK + r.START_EPOCH().call() + season_epochs + 2
+        split = LOOKBACK + max(0, r.START_EPOCH().call() - base) + season_epochs + 2
         calm = range_candles(split, seed=seed, hourly_vol=0.006)
         candles = calm + range_candles(total - split, seed=seed + 1, hourly_vol=0.018, start=calm[-1].close)
     else:
@@ -517,6 +519,7 @@ def main() -> None:
     t0 = time.time()
     with open(args.log, "w") as log:
         runner = Runner(chain, candles, p0, contestants, args, log)
+        runner.base = base
         # A deployment whose season already ended (e.g. on a testnet, where time can't be skipped): mark its days and
         # connect a fresh season with a registration window, through BondManager.startSeason.
         r = reg.functions
