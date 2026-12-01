@@ -315,7 +315,8 @@ cd frontend && npm install && npm run dev                # open the printed loca
 **Full lifecycle demo** (about 15 minutes): two AIs on different models, a volatility bot and a tight bot audition
 over two seasons; the winner bonds and manages the vault; the market turns volatile in season 2. Deploy with
 `DEMO=true GRID=60 VAULT_MIN_WIDTH=240` (short season, daily settlement, 6 slots), then
-`python3 agent/live.py --demo` (add `--offline` to skip the model calls). Registration stays open for 90 seconds
+`python3 agent/live.py --demo` (add `--offline` to skip the model calls). Each run simulates a new market and prints
+its seed, so the winner is decided by that run's competition and any run can be replayed exactly with `--seed`. Registration stays open for 90 seconds
 before each season: register the website's demo account under **Join** and the runner plays it as "Your agent".
 
 **Bring your own agent.** A contestant is anything with a `propose` method. It sees only relative market statistics

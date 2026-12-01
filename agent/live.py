@@ -384,12 +384,15 @@ def main() -> None:
     ap.add_argument("--seasons", type=int, default=None, help="seasons to run (default 1; 2 with --demo)")
     ap.add_argument("--contestants", default=None, help="comma-separated: ai,ai2,volbot,tight")
     ap.add_argument("--ai-model", default=None, help="model for 'ai' (default: OPENROUTER_MODEL or Nemotron)")
-    ap.add_argument("--ai2-model", default="google/gemma-4-31b-it:free", help="model for the second AI, 'ai2'")
+    ap.add_argument("--ai2-model", default="baidu/ernie-5.5-flash-preview:free", help="model for the second AI, 'ai2'")
     ap.add_argument("--ai-every", type=int, default=1, help="ask the model every N epochs; hold the range between")
     ap.add_argument("--manage-every", type=int, default=3, help="the manager moves the vault at most every N epochs")
     ap.add_argument("--registration-wait", type=int, default=None,
                     help="seconds of real time to keep registration open before each season (default 0; 90 in --demo)")
     ap.add_argument("--offline", action="store_true", help="never call the model API")
+    ap.add_argument("--seed", type=int, default=None,
+                    help="market seed for --synthetic/--demo prices (default: a new random one each run, printed so any "
+                         "run can be replayed exactly)")
     ap.add_argument("--rpc", default="http://127.0.0.1:8545")
     ap.add_argument("--deployment", default=os.path.join(ROOT, "deployments", "31337.json"))
     ap.add_argument("--log", default=os.path.join(ROOT, "agent", "logs", "live.jsonl"))
@@ -406,16 +409,17 @@ def main() -> None:
     r = reg.functions
     season_epochs = (args.days or r.SEASON_DAYS().call()) * r.EPOCHS_PER_DAY().call()
     total = LOOKBACK + r.START_EPOCH().call() + seasons * (season_epochs + 6) + 8
+    seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(3), "big")
     if args.data:
         candles = load_candles(args.data)[-total:]
     elif args.demo:
         # Season 1: a calm range-bound market. From season 2 the market turns much more volatile (still
         # range-bound): the strategy that won the calm regime may no longer be the best one.
         split = LOOKBACK + r.START_EPOCH().call() + season_epochs + 2
-        calm = range_candles(split, hourly_vol=0.006)
-        candles = calm + range_candles(total - split, seed=12, hourly_vol=0.018, start=calm[-1].close)
+        calm = range_candles(split, seed=seed, hourly_vol=0.006)
+        candles = calm + range_candles(total - split, seed=seed + 1, hourly_vol=0.018, start=calm[-1].close)
     else:
-        candles = synthetic_candles(total)
+        candles = synthetic_candles(total, seed=seed)
     if len(candles) < total:
         sys.exit(f"need {total} candles, have {len(candles)}")
     p0 = candles[LOOKBACK - 1].close  # the pool starts at tick 0 = this price
@@ -429,7 +433,8 @@ def main() -> None:
         "tight": TightBot(),
     }
     contestants = {n: pool[n] for n in names}
-    print(f"price source: {args.data or ('range-bound demo market' if args.demo else 'synthetic random walk')}")
+    print(f"price source: {args.data or ('range-bound demo market' if args.demo else 'synthetic random walk')}"
+          + ("" if args.data else f", market seed {seed} (replay this exact market with --seed {seed})"))
     for n, a in contestants.items():
         if isinstance(a, AIRanger):
             print(f"{n}: {a.provider}" + (f" ({a.model}), asked every {args.ai_every} epoch(s)" if a.model else " stand-in"))

@@ -111,7 +111,7 @@ function Name({ c }: { c: Contestant }) {
   return (
     <span className="who">
       <span className={`avatar avatar--${c.kind}`}>
-        {({ ai: "N", ai2: "G", bot: "VB", tight: "TB", guest: "You", other: "?" } as const)[c.kind]}
+        {({ ai: "N", ai2: "E", bot: "VB", tight: "TB", guest: "You", other: "?" } as const)[c.kind]}
       </span>
       <span>
         <span className="who__name">{c.name}</span>
