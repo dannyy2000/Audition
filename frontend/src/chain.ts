@@ -41,6 +41,11 @@ export const LABELS: Record<string, { name: string; kind: Kind }> = {
   "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc": { name: "Volatility bot", kind: "bot" },
   "0x90f79bf6eb2c4f870365e785982e1f101e93b906": { name: "Tight bot", kind: "tight" },
   "0x15d34aaf54267db7d7c367839aaf71a00a2c6a65": { name: "Your agent", kind: "guest" },
+  // Testnet contestant wallets (agent/live.py on Unichain Sepolia).
+  "0xa4b4a60fa76a1d25bce442e2c5bdc542305face7": { name: "AI · Nemotron", kind: "ai" },
+  "0x8ff40e31dff6a909230a6b308e2505e60cc83ba6": { name: "AI · ERNIE", kind: "ai2" },
+  "0x51a76f12da29b24f984697b6676922a88d78150f": { name: "Volatility bot", kind: "bot" },
+  "0xa08cce857237f228c8a5650327da57cefa911ee0": { name: "Tight bot", kind: "tight" },
   // Testnet: the builder's wallet plays as "your agent" when registered from the website.
   "0x58a8d815ee6d1ddd027341650139b21c3258172b": { name: "Your agent", kind: "guest" },
 };
