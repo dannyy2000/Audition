@@ -69,7 +69,12 @@ def abi(name: str) -> list:
 
 class Chain:
     def __init__(self, rpc: str, deployment: dict):
-        self.w3 = Web3(Web3.HTTPProvider(rpc))
+        from requests.exceptions import ConnectionError as ReqConnectionError, HTTPError, Timeout
+        from web3.providers.rpc.utils import ExceptionRetryConfiguration
+
+        # Public RPCs rate-limit (HTTP 429): retry reads with backoff instead of crashing.
+        retry = ExceptionRetryConfiguration(errors=(ReqConnectionError, HTTPError, Timeout), retries=8, backoff_factor=1.5)
+        self.w3 = Web3(Web3.HTTPProvider(rpc, exception_retry_configuration=retry))
         if not self.w3.is_connected():
             sys.exit(f"cannot reach {rpc}: start anvil and deploy first (see script/Deploy.s.sol)")
         self.d = deployment
@@ -138,6 +143,15 @@ class Chain:
         return self.w3.eth.contract(address=address, abi=abi("ContestRegistry"))
 
     def send(self, fn, sender: str, value: int = 0):
+        for attempt in range(8):
+            try:
+                return self._send(fn, sender, value)
+            except Exception as e:  # a rate-limited send was rejected, not sent: wait and retry
+                if "429" not in str(e) or attempt == 7:
+                    raise
+                time.sleep(3 * (attempt + 1))
+
+    def _send(self, fn, sender: str, value: int = 0):
         # 50% gas headroom: some calls (e.g. a final settlement on handover) do more work if the clock has moved on
         # between the gas estimate and the transaction itself.
         gas = fn.estimate_gas({"from": sender, "value": value})
@@ -439,6 +453,8 @@ def main() -> None:
     ap.add_argument("--ai2-model", default="baidu/ernie-5.5-flash-preview:free", help="model for the second AI, 'ai2'")
     ap.add_argument("--ai-every", type=int, default=1, help="ask the model every N epochs; hold the range between")
     ap.add_argument("--manage-every", type=int, default=3, help="the manager moves the vault at most every N epochs")
+    ap.add_argument("--start-delay", type=int, default=10,
+                    help="public chain: epochs of registration before a newly started season begins")
     ap.add_argument("--registration-wait", type=int, default=None,
                     help="seconds of real time to keep registration open before each season (default 0; 90 in --demo)")
     ap.add_argument("--offline", action="store_true", help="never call the model API")
@@ -498,9 +514,19 @@ def main() -> None:
     t0 = time.time()
     with open(args.log, "w") as log:
         runner = Runner(chain, candles, p0, contestants, args, log)
+        # A deployment whose season already ended (e.g. on a testnet, where time can't be skipped): mark its days and
+        # connect a fresh season with a registration window, through BondManager.startSeason.
+        r = reg.functions
+        if chain.epoch() > r.START_EPOCH().call() + r.SEASON_DAYS().call() * r.EPOCHS_PER_DAY().call():
+            runner.close_days(reg)
+            nxt = chain.deploy_next_season(reg, chain.epoch() + args.start_delay)
+            chain.send(chain.bonds.functions.startSeason(nxt.address), chain.market)
+            print(f"the deployed season had ended: started a new season at {nxt.address} "
+                  f"(registration open for {args.start_delay} epochs)")
+            reg = nxt
         for season in range(1, seasons + 1):
             if season > 1:
-                nxt = chain.deploy_next_season(reg, chain.epoch() + 2)
+                nxt = chain.deploy_next_season(reg, chain.epoch() + (2 if chain.local else args.start_delay))
                 chain.send(chain.bonds.functions.startSeason(nxt.address), chain.market)
                 reg = nxt
             runner.run_season(reg, season, args.days)

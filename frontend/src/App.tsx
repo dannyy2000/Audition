@@ -10,9 +10,10 @@ import type { Wallet } from "./wallet";
 import { Faq } from "./components/Faq";
 import { Footer } from "./components/Footer";
 import { useSeason } from "./useSeason";
+import { POLL_MS } from "./chain";
 
 export default function App() {
-  const state = useSeason();
+  const state = useSeason(POLL_MS);
   const [wallet, setWallet] = useState<Wallet | null>(null);
   return (
     <>

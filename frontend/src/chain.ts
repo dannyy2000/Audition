@@ -22,6 +22,8 @@ export type Deployment = {
 };
 
 const CHAIN_ID = Number(import.meta.env.VITE_CHAIN_ID ?? 31337);
+/** How often the page refreshes from the chain: fast on a local chain, gently on a public RPC. */
+export const POLL_MS = CHAIN_ID === 31337 ? 4000 : 15000;
 const RPC_URL = (import.meta.env.VITE_RPC_URL as string | undefined) ?? "http://127.0.0.1:8545";
 
 export const deployment: Deployment | undefined = Object.entries(deployments).find(([path]) =>
@@ -31,6 +33,8 @@ export const deployment: Deployment | undefined = Object.entries(deployments).fi
 export const client: PublicClient = createPublicClient({
   chain: CHAIN_ID === unichainSepolia.id ? unichainSepolia : { ...foundry, id: CHAIN_ID },
   transport: http(RPC_URL),
+  // Bundle the many reads of one refresh into a few multicalls: public RPCs rate-limit busy pages.
+  batch: CHAIN_ID === 31337 ? undefined : { multicall: true },
 }) as PublicClient;
 
 // Known contestants. The registry stores addresses only; names are display labels.

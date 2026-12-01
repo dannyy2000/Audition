@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { BaseError, ContractFunctionRevertedError, formatUnits, maxUint256, parseUnits, type Address } from "viem";
 import abis from "../abis.json";
-import { client, deployment } from "../chain";
+import { client, deployment, POLL_MS } from "../chain";
 import type { SeasonState } from "../useSeason";
 import { erc20, write, type Wallet } from "../wallet";
 import { Connect } from "./Connect";
@@ -61,7 +61,7 @@ export function DepositPanel({
 
   useEffect(() => {
     refresh();
-    const id = setInterval(refresh, 5000);
+    const id = setInterval(refresh, POLL_MS);
     return () => clearInterval(id);
   }, [refresh]);
 

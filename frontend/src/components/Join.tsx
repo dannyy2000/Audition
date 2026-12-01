@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { formatEther, type Address } from "viem";
 import abis from "../abis.json";
-import { client, deployment } from "../chain";
+import { client, deployment, POLL_MS } from "../chain";
 import type { Wallet } from "../wallet";
 import { Connect } from "./Connect";
 
@@ -40,7 +40,7 @@ export function Join({ wallet, setWallet }: { wallet: Wallet | null; setWallet: 
 
   useEffect(() => {
     refresh();
-    const id = setInterval(refresh, 3000);
+    const id = setInterval(refresh, POLL_MS);
     return () => clearInterval(id);
   }, [refresh]);
 
