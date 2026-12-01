@@ -34,19 +34,61 @@ export function demoWallet(): Wallet {
   return { client: createWalletClient({ account, chain: CHAIN, transport: http(RPC_URL) }), address: account.address, kind: "demo" };
 }
 
-type Eip1193 = { request: (args: { method: string; params?: unknown[] }) => Promise<unknown> };
+type Eip1193 = {
+  request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
+  isMetaMask?: boolean;
+  providers?: Eip1193[];
+};
+
+/** The browser wallet: MetaMask if several wallet extensions are installed. */
+function browserWallet(): Eip1193 | undefined {
+  const eth = (window as unknown as { ethereum?: Eip1193 }).ethereum;
+  if (!eth) return undefined;
+  return eth.providers?.find((p) => p.isMetaMask) ?? eth;
+}
+
+/** Turn wallet errors into something a person can act on. */
+function walletError(e: unknown): Error {
+  const err = e as { code?: number; message?: string; shortMessage?: string };
+  if (err?.code === 4001) return new Error("You rejected the request in MetaMask.");
+  if (err?.code === -32002)
+    return new Error("MetaMask already has a request waiting: open the MetaMask extension and approve or reject it.");
+  return new Error(err?.shortMessage ?? err?.message ?? String(e));
+}
 
 export async function injectedWallet(): Promise<Wallet> {
-  const eth = (window as unknown as { ethereum?: Eip1193 }).ethereum;
-  if (!eth) throw new Error("No browser wallet found. Install MetaMask (or use the demo account on a local chain).");
-  const wallet = createWalletClient({ chain: CHAIN, transport: custom(eth) });
-  const [address] = await wallet.requestAddresses();
+  const eth = browserWallet();
+  if (!eth) throw new Error("No browser wallet found. Install MetaMask in this browser (or use the demo account on a local chain).");
   try {
-    await wallet.switchChain({ id: CHAIN.id });
-  } catch {
-    await wallet.addChain({ chain: CHAIN });
+    const [address] = (await eth.request({ method: "eth_requestAccounts" })) as Address[];
+    if (!address) throw new Error("MetaMask returned no account: unlock MetaMask and try again.");
+    const chainId = `0x${CHAIN.id.toString(16)}`;
+    if ((await eth.request({ method: "eth_chainId" })) !== chainId) {
+      try {
+        await eth.request({ method: "wallet_switchEthereumChain", params: [{ chainId }] });
+      } catch (e) {
+        if ((e as { code?: number }).code !== 4902) throw e;
+        // The network isn't in MetaMask yet: add it, then switch to it.
+        await eth.request({
+          method: "wallet_addEthereumChain",
+          params: [
+            {
+              chainId,
+              chainName: CHAIN.name,
+              nativeCurrency: CHAIN.nativeCurrency,
+              rpcUrls: [RPC_URL],
+              blockExplorerUrls: CHAIN.blockExplorers ? [CHAIN.blockExplorers.default.url] : undefined,
+            },
+          ],
+        });
+        await eth.request({ method: "wallet_switchEthereumChain", params: [{ chainId }] });
+      }
+    }
+    const wallet = createWalletClient({ account: address, chain: CHAIN, transport: custom(eth) });
+    return { client: wallet, address, kind: "injected" };
+  } catch (e) {
+    throw walletError(e);
   }
-  return { client: wallet, address, kind: "injected" };
 }
 
 /** Send a contract write and wait until it is mined. Returns the transaction hash. */
