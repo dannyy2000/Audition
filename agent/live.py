@@ -163,7 +163,23 @@ class Chain:
         receipt = self.w3.eth.wait_for_transaction_receipt(tx)
         if receipt.status != 1:
             raise RuntimeError(f"transaction failed: {tx.hex()}")
+        self.wait_for_block(receipt.blockNumber)
         return receipt
+
+    def wait_for_block(self, block: int) -> None:
+        """Read-after-write: a public RPC is several nodes that are not all at the same block, so before reading what a
+        transaction changed, wait until the node answering us has that block (several confirmations in a row)."""
+        if self.local:
+            return
+        seen = 0
+        for _ in range(60):
+            if self.w3.eth.block_number >= block:
+                seen += 1
+                if seen >= 3:
+                    return
+            else:
+                seen = 0
+            time.sleep(0.5)
 
     def now(self) -> int:
         return self.w3.eth.get_block("latest")["timestamp"]
@@ -294,6 +310,10 @@ class Runner:
                 break
             if cur <= last_epoch - 1:
                 self.commit(reg, cur, pending, rails)
+            # Catch a promotion even if the read right after closing the day was stale (public RPC lag).
+            promoted = r.promoted().call()
+            if promoted != ZERO:
+                self.post_bond(promoted)
             if cur <= last_epoch:
                 self.manage(cur)
                 for price in self.candles[LOOKBACK + cur - self.base].path()[1:]:
