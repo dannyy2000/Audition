@@ -302,7 +302,12 @@ class Runner:
             if c is None:
                 continue
             lower, upper, salt, reason, p = c
-            receipt = self.chain.send(r.reveal(cur - 1, lower, upper, salt, reason), ACCOUNTS[name])
+            try:
+                receipt = self.chain.send(r.reveal(cur - 1, lower, upper, salt, reason), ACCOUNTS[name])
+            except (RuntimeError, *REVERTS) as e:  # e.g. the epoch moved on (slow public chain): this reveal is missed
+                print(f"   {name}: reveal for epoch {cur - 1} failed ({str(e)[:60]}); it counts as missed")
+                self.write({"type": "missed", "contestant": name, "epoch": cur - 1, "what": "reveal"})
+                continue
             ret = r.ghostReturnWad(ACCOUNTS[name], cur - 1).call() / WAD
             inc = r.epochScores(cur - 1).call()[0] / WAD
             excess = round(100 * (ret - inc), 4)
@@ -330,7 +335,12 @@ class Runner:
             lower, upper = to_ticks(p, price_rel, rails)
             salt = os.urandom(32)
             commitment = r.commitmentFor(ACCOUNTS[name], cur + 1, lower, upper, salt, p.reason).call()
-            receipt = self.chain.send(r.commit(cur + 1, commitment), ACCOUNTS[name])
+            try:
+                receipt = self.chain.send(r.commit(cur + 1, commitment), ACCOUNTS[name])
+            except (RuntimeError, *REVERTS) as e:  # e.g. the epoch moved on (slow public chain): skip this commit
+                print(f"   {name}: commit for epoch {cur + 1} failed ({str(e)[:60]}); skipped")
+                self.write({"type": "missed", "contestant": name, "epoch": cur + 1, "what": "commit"})
+                continue
             pending[name][cur + 1] = (lower, upper, salt, p.reason, p)
             self.write({"type": "commit", "contestant": name, "epoch": cur + 1, "commitment": commitment.hex(),
                         "tx": receipt.transactionHash.hex()})
