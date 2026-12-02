@@ -181,7 +181,10 @@ class Chain:
         if limit == cur:
             return
         params = (limit < cur, -(10**24), limit)  # exact input, stops at the price limit
-        self.send(self.router.functions.swap(self.key, params, (False, False), b""), self.market)
+        try:
+            self.send(self.router.functions.swap(self.key, params, (False, False), b""), self.market)
+        except (RuntimeError, *REVERTS):
+            pass  # a stale price read on a lagging public RPC: skip this one market trade
 
     def next_epoch(self) -> None:
         start = self.hook.functions.epochStart(self.epoch() + 1).call()

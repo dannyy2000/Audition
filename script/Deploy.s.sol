@@ -154,7 +154,7 @@ contract Deploy is Script {
                 baseBps: 2000,
                 minWidth: int24(int256(vm.envOr("VAULT_MIN_WIDTH", uint256(600)))),
                 maxTwapDeviation: 200,
-                twapWindow: 1800,
+                twapWindow: uint32(vm.envOr("VAULT_TWAP_WINDOW", uint256(1800))),
                 maxRebalancesPerDay: 24,
                 period: uint32(periodSeconds)
             })
