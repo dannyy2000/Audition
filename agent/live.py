@@ -128,7 +128,11 @@ class Chain:
         """Public chain: top up each contestant wallet so it can pay the entry stake and its gas."""
         if self.local:
             return
-        need = stake + Web3.to_wei(0.0002, "ether")
+        have = self.w3.eth.get_balance(self.market)
+        if have < Web3.to_wei(0.001, "ether"):
+            sys.exit(f"the market wallet {self.market} has only {Web3.from_wei(have, 'ether')} ETH: get test ETH from a "
+                     "Unichain Sepolia faucet (about 0.005 is plenty for a season) and run again")
+        need = stake + Web3.to_wei(0.00005, "ether")  # the stake plus gas for a season of commits and reveals
         for name in names:
             addr = ACCOUNTS[name]
             if addr == self.market:
