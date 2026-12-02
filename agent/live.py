@@ -163,8 +163,39 @@ class Chain:
         receipt = self.w3.eth.wait_for_transaction_receipt(tx)
         if receipt.status != 1:
             raise RuntimeError(f"transaction failed: {tx.hex()}")
-        self.wait_for_block(receipt.blockNumber)
         return receipt
+
+    def send_many(self, calls):
+        """Send one transaction per (fn, sender) without waiting in between (each sender is its own wallet, so their
+        nonces don't collide), then wait for all of them. Returns a receipt or the exception, per call."""
+        sent = []
+        for fn, sender in calls:
+            try:
+                gas = fn.estimate_gas({"from": sender})
+                sent.append(fn.transact({"from": sender, "gas": gas * 3 // 2}))
+            except Exception as e:  # noqa: BLE001 - reported per call
+                sent.append(e)
+        out = []
+        for tx in sent:
+            if isinstance(tx, Exception):
+                out.append(tx)
+                continue
+            try:
+                receipt = self.w3.eth.wait_for_transaction_receipt(tx)
+                out.append(receipt if receipt.status == 1 else RuntimeError(f"transaction failed: {tx.hex()}"))
+            except Exception as e:  # noqa: BLE001
+                out.append(e)
+        return out
+
+    def read_at(self, call, block: int):
+        """Read a value as of `block`: on a public RPC some nodes may not have that block yet, so retry briefly."""
+        for attempt in range(20):
+            try:
+                return call.call(block_identifier=block)
+            except Exception:  # noqa: BLE001 - node behind: try again
+                if attempt == 19:
+                    raise
+                time.sleep(0.5)
 
     def wait_for_block(self, block: int) -> None:
         """Read-after-write: a public RPC is several nodes that are not all at the same block, so before reading what a
@@ -324,53 +355,82 @@ class Runner:
 
     def reveal(self, reg, cur: int, pending) -> None:
         r = reg.functions
-        for name in self.contestants:
-            c = pending[name].pop(cur - 1, None)
-            if c is None:
-                continue
-            lower, upper, salt, reason, p = c
-            try:
-                receipt = self.chain.send(r.reveal(cur - 1, lower, upper, salt, reason), ACCOUNTS[name])
-            except (RuntimeError, *REVERTS) as e:  # e.g. the epoch moved on (slow public chain): this reveal is missed
-                print(f"   {name}: reveal for epoch {cur - 1} failed ({str(e)[:60]}); it counts as missed")
+        todo = [(n, pending[n].pop(cur - 1)) for n in self.contestants if cur - 1 in pending[n]]
+        results = self.chain.send_many(
+            [(r.reveal(cur - 1, c[0], c[1], c[2], c[3]), ACCOUNTS[n]) for n, c in todo]
+        )
+        for (name, (lower, upper, salt, reason, p)), res in zip(todo, results):
+            if isinstance(res, Exception):  # e.g. the epoch moved on (slow public chain): this reveal is missed
+                print(f"   {name}: reveal for epoch {cur - 1} failed ({str(res)[:60]}); it counts as missed")
                 self.write({"type": "missed", "contestant": name, "epoch": cur - 1, "what": "reveal"})
                 continue
-            ret = r.ghostReturnWad(ACCOUNTS[name], cur - 1).call() / WAD
-            inc = r.epochScores(cur - 1).call()[0] / WAD
+            ret = self.chain.read_at(r.ghostReturnWad(ACCOUNTS[name], cur - 1), res.blockNumber) / WAD
+            inc = self.chain.read_at(r.epochScores(cur - 1), res.blockNumber)[0] / WAD
             excess = round(100 * (ret - inc), 4)
             self.history[name].append({"lower_pct": p.lower_pct, "upper_pct": p.upper_pct, "excess_pct": excess})
             self.write({
                 "type": "reveal", "contestant": name, "epoch": cur - 1, "lower_tick": lower, "upper_tick": upper,
                 "reason": reason, "source": p.source, "return_pct": round(100 * ret, 4),
-                "incumbent_pct": round(100 * inc, 4), "excess_pct": excess, "tx": receipt.transactionHash.hex(),
+                "incumbent_pct": round(100 * inc, 4), "excess_pct": excess, "tx": res.transactionHash.hex(),
             })
+
+    def _decide(self, cur: int):
+        """Every contestant's proposal for epoch cur + 1. Live AIs are asked in parallel; if one hasn't answered while
+        there is still time to commit, it keeps its last decision instead of missing the epoch."""
+        from concurrent.futures import ThreadPoolExecutor, wait
+
+        view = market_view(self.candles, LOOKBACK + cur - self.base + 1, LOOKBACK)
+        out, asks = {}, {}
+        for name, agent in self.contestants.items():
+            live_ai = isinstance(agent, AIRanger) and not agent.offline
+            if live_ai and (name not in self.held or self.step % self.args.ai_every == 0):
+                asks[name] = agent
+            elif live_ai:
+                h = self.held[name]
+                out[name] = Proposal(h.lower_pct, h.upper_pct, f"held: {h.reason}"[:200], "held")
+            else:
+                out[name] = agent.propose(view, self.history[name])
+        if asks:
+            # Leave time to commit before the epoch ends (local chain: time only moves when we say so).
+            end = self.chain.hook.functions.epochStart(cur + 1).call()
+            budget = None if self.chain.local else max(5, end - self.chain.now() - 30)
+            pool = ThreadPoolExecutor(max_workers=len(asks))
+            futures = {name: pool.submit(agent.propose, view, self.history[name]) for name, agent in asks.items()}
+            wait(futures.values(), timeout=budget)
+            for name, fut in futures.items():
+                if fut.done() and fut.exception() is None:
+                    out[name] = fut.result()
+                    self.held[name], self.asked = out[name], self.asked + 1
+                else:
+                    h = self.held.get(name) or self.contestants[name]._offline(view)
+                    out[name] = Proposal(h.lower_pct, h.upper_pct, f"held (model too slow this epoch): {h.reason}"[:200], "held")
+            pool.shutdown(wait=False, cancel_futures=True)
+        return out
 
     def commit(self, reg, cur: int, pending, rails: Guardrails) -> None:
         r = reg.functions
-        view = market_view(self.candles, LOOKBACK + cur - self.base + 1, LOOKBACK)
         price_rel = tick_to_price(self.chain.tick())
-        for name, agent in self.contestants.items():
-            live_ai = isinstance(agent, AIRanger) and not agent.offline
-            if live_ai and name in self.held and self.step % self.args.ai_every:
-                h = self.held[name]
-                p = Proposal(h.lower_pct, h.upper_pct, f"held: {h.reason}"[:200], "held")
-            else:
-                p = agent.propose(view, self.history[name])
-                if live_ai:
-                    self.held[name], self.asked = p, self.asked + 1
+        decisions = self._decide(cur)
+        batch = []
+        for name, p in decisions.items():
             self.latest[name] = p
             lower, upper = to_ticks(p, price_rel, rails)
             salt = os.urandom(32)
-            commitment = r.commitmentFor(ACCOUNTS[name], cur + 1, lower, upper, salt, p.reason).call()
-            try:
-                receipt = self.chain.send(r.commit(cur + 1, commitment), ACCOUNTS[name])
-            except (RuntimeError, *REVERTS) as e:  # e.g. the epoch moved on (slow public chain): skip this commit
-                print(f"   {name}: commit for epoch {cur + 1} failed ({str(e)[:60]}); skipped")
+            # Same hash as ContestRegistry.commitmentFor, computed locally (saves a round trip per contestant).
+            commitment = Web3.keccak(self.chain.w3.codec.encode(
+                ["address", "uint256", "int24", "int24", "bytes32", "bytes32"],
+                [ACCOUNTS[name], cur + 1, lower, upper, salt, Web3.keccak(text=p.reason)],
+            ))
+            batch.append((name, lower, upper, salt, p, commitment))
+        results = self.chain.send_many([(r.commit(cur + 1, b[5]), ACCOUNTS[b[0]]) for b in batch])
+        for (name, lower, upper, salt, p, commitment), res in zip(batch, results):
+            if isinstance(res, Exception):  # e.g. the epoch moved on (slow public chain): skip this commit
+                print(f"   {name}: commit for epoch {cur + 1} failed ({str(res)[:60]}); skipped")
                 self.write({"type": "missed", "contestant": name, "epoch": cur + 1, "what": "commit"})
                 continue
             pending[name][cur + 1] = (lower, upper, salt, p.reason, p)
             self.write({"type": "commit", "contestant": name, "epoch": cur + 1, "commitment": commitment.hex(),
-                        "tx": receipt.transactionHash.hex()})
+                        "tx": res.transactionHash.hex()})
 
     def close_days(self, reg) -> None:
         r = reg.functions
@@ -381,17 +441,18 @@ class Runner:
                 return
             day = r.daysClosed().call() + 1  # read before sending: a public RPC may lag just after a write
             try:
-                self.chain.send(r.closeDay(), self.chain.market)
+                receipt = self.chain.send(r.closeDay(), self.chain.market)
             except (RuntimeError, *REVERTS):
                 return  # a lagging node said the day could close but it can't yet: try again next epoch
+            at = receipt.blockNumber
             line = []
             for name in self.contestants:
-                d = r.dailyScoreWad(ACCOUNTS[name], day - 1).call() / WAD
-                t = r.tStatWad(ACCOUNTS[name]).call() / WAD
+                d = self.chain.read_at(r.dailyScoreWad(ACCOUNTS[name], day - 1), at) / WAD
+                t = self.chain.read_at(r.tStatWad(ACCOUNTS[name]), at) / WAD
                 line.append(f"{name}: d={100 * d:+.3f}% t={t:+.2f}")
                 self.write({"type": "day", "contestant": name, "day": day, "daily_pct": round(100 * d, 4),
                             "t_stat": round(t, 3)})
-            promoted = r.promoted().call()
+            promoted = self.chain.read_at(r.promoted(), at)
             print(f"day {day:>2} closed  " + "  ".join(line) + (f"  PROMOTED {self.name_of(promoted)}"
                                                                if promoted != ZERO else ""))
             if promoted != ZERO:
