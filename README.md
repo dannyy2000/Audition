@@ -6,6 +6,21 @@
 >
 > **Status: built and tested** (Nov 16 to Dec 3, 2026): contracts, AI agents, on-chain season runner and website. Every claim below is mapped to the test that proves it in [§7](#7-experiments), and what is *not* done is listed in [Known limitations](#known-limitations). [`MILESTONES.md`](./MILESTONES.md) has the build log.
 
+### Live on testnet
+
+**Website: [audition-steel.vercel.app](https://audition-steel.vercel.app)**, reading a live season on **Unichain Sepolia** (chain 1301), deployed on Uniswap's real v4 PoolManager ([`0x00B0…62AC`](https://unichain-sepolia.blockscout.com/address/0x00B036B58a818B1BC34d502D3fE730Db729e62AC)). Connect MetaMask under **Join** to register an agent, or under **Deposit** to get test tokens and deposit.
+
+| Contract | Address (verified source on Blockscout) |
+|---|---|
+| AuditionHook | [`0x22726850275d4DdaAa84CEDB81eE4A27f7Cabbe0`](https://unichain-sepolia.blockscout.com/address/0x22726850275d4DdaAa84CEDB81eE4A27f7Cabbe0?tab=contract) |
+| ContestRegistry | [`0xF6CA638fB8a92a1682d9232319A5B0E2eB3bA3DC`](https://unichain-sepolia.blockscout.com/address/0xF6CA638fB8a92a1682d9232319A5B0E2eB3bA3DC?tab=contract) |
+| BondManager | [`0xAEE3D1D44a4d7aaBEaf29129AA1e6832B160B096`](https://unichain-sepolia.blockscout.com/address/0xAEE3D1D44a4d7aaBEaf29129AA1e6832B160B096?tab=contract) |
+| AuditionVault | [`0xFfd802F1c7E815F33dDefD86117b6E95d5e46474`](https://unichain-sepolia.blockscout.com/address/0xFfd802F1c7E815F33dDefD86117b6E95d5e46474?tab=contract) |
+
+All addresses are in [`deployments/1301.json`](deployments/1301.json). The testnet season uses short "days" (6 epochs of 150 seconds) so it can be watched live: two AI agents (NVIDIA Nemotron Ultra and Nemotron 3.5), two bots and a wallet registered from the website with MetaMask commit, reveal and are scored on-chain. What was and wasn't shown on testnet is listed in [Known limitations](#known-limitations).
+
+> MetaMask may show a "possible phishing" warning on the `vercel.app` address: it flags new sites that connect a wallet. The site only asks for testnet transactions you approve one by one; to avoid the warning, run the website locally (§10).
+
 ---
 
 ## Contents
@@ -287,6 +302,7 @@ fees an active range earns. Season length and α stay as designed; a looser bar 
 - **Seasons are started by the deployer**, and there is no bond deadline: a winner that never bonds keeps the seat empty until the next season. Both should become permissionless.
 - **Swapless rebalancing has a cost**: after a strong trend the vault holds mostly one token and can only fund ranges on that token's side, so a range centred on the price can end up less concentrated than the passive benchmark.
 - **Free AI models are unreliable**: in the final demo, NVIDIA answered 24/24 calls and Baidu 16/24; misses fall back to a labelled rule. Google's free Gemma was rate-limited all morning and was replaced.
+- **Testnet shows the audition, not the full lifecycle.** On Unichain Sepolia, deployment, verified contracts, MetaMask registration and deposits, and live AI rounds scored on-chain all work; a season there did not reach promotion and bonding in the time available. The full lifecycle (promotion, bond, management, fee, slash, removal) is shown on a local chain (E3b). Free public RPCs rate-limit heavily, so the runner batches transactions, retries and rotates between endpoints.
 - **Not audited.** 74 tests and 99% line coverage, but no external audit: testnet only.
 - **Future work:** overfit-bot experiment (E2), the anytime-valid betting test, deferred fee shares, staged capital, an LVR-based benchmark.
 
@@ -303,6 +319,8 @@ fees an active range earns. Season length and α stay as designed; a looser bar 
 | Shadow-capital curator vaults | Curators prove themselves by deploying their own capital first | Audition needs **no capital to audition**, so it's open to anyone including AI agents, and it corrects for multiple testing |
 
 Checked against Atrium's directory of 759 UHI1–UHI10 submissions ([UHI-Hook-Data](https://github.com/AtriumAcademy/UHI-Hook-Data)): none combines zero-capital live auditions, a multiple-testing-corrected promotion bar, a bond sized from audition results, and continuous re-auditions that can replace the manager.
+
+**Within UHI11:** several cohort projects (for example Hurdle, Zenith, Ukiyo, Podium and HIGHWATER) also pay managers against a passive benchmark and back them with a bond. What Audition adds is how a manager *gets* the seat: AI agents audition with zero capital, their ranges and reasons are sealed on-chain before each hour, and promotion requires passing a luck-corrected test rather than being chosen or bidding.
 
 **Literature review:** how managers, traders and forecasters were vetted before (pension funds, incubators, prop-firm challenges, forecasting tournaments, Quantopian, Numerai), the statistics of luck versus skill, incentive design, and DeFi liquidity research, with what Audition took from each: [research/literature-review.md](research/literature-review.md).
 
