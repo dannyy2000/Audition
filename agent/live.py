@@ -352,7 +352,10 @@ class Runner:
                 for price in self.candles[LOOKBACK + cur - self.base].path()[1:]:
                     chain.swap_to(self.pool_tick(price))
             self.maybe_settle()
-            chain.next_epoch()
+            # Only wait if this round finished inside its own epoch. If it ran over into the next epoch, start that
+            # round now: waiting for the epoch after would skip a round, and everyone would miss a reveal.
+            if chain.epoch() == cur:
+                chain.next_epoch()
             self.step += 1
 
     def reveal(self, reg, cur: int, pending) -> None:
@@ -395,7 +398,8 @@ class Runner:
         if asks:
             # Leave time to commit before the epoch ends (local chain: time only moves when we say so).
             end = self.chain.hook.functions.epochStart(cur + 1).call()
-            budget = None if self.chain.local else max(5, end - self.chain.now() - 30)
+            # Leave at least half the epoch for the commits, trades and settlement that follow.
+            budget = None if self.chain.local else max(5, end - self.chain.now() - self.chain.hook.functions.EPOCH_LENGTH().call() // 2)
             pool = ThreadPoolExecutor(max_workers=len(asks))
             futures = {name: pool.submit(agent.propose, view, self.history[name]) for name, agent in asks.items()}
             wait(futures.values(), timeout=budget)
