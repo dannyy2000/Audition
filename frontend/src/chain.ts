@@ -32,7 +32,8 @@ export const deployment: Deployment | undefined = Object.entries(deployments).fi
 
 export const client: PublicClient = createPublicClient({
   chain: CHAIN_ID === unichainSepolia.id ? unichainSepolia : { ...foundry, id: CHAIN_ID },
-  transport: http(RPC_URL),
+  // Public RPCs can be slow under load: wait longer and retry quietly before a refresh counts as failed.
+  transport: http(RPC_URL, CHAIN_ID === 31337 ? undefined : { timeout: 30_000, retryCount: 4, retryDelay: 1_500 }),
   // Bundle the many reads of one refresh into a few multicalls: public RPCs rate-limit busy pages.
   batch: CHAIN_ID === 31337 ? undefined : { multicall: true },
 }) as PublicClient;
