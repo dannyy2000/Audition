@@ -1,4 +1,4 @@
-import { createPublicClient, http, type Address, type PublicClient } from "viem";
+import { createPublicClient, fallback, http, type Address, type PublicClient } from "viem";
 import { foundry, unichainSepolia } from "viem/chains";
 import abis from "./abis.json";
 
@@ -24,7 +24,12 @@ export type Deployment = {
 const CHAIN_ID = Number(import.meta.env.VITE_CHAIN_ID ?? 31337);
 /** How often the page refreshes from the chain: fast on a local chain, gently on a public RPC. */
 export const POLL_MS = CHAIN_ID === 31337 ? 4000 : 15000;
-const RPC_URL = (import.meta.env.VITE_RPC_URL as string | undefined) ?? "http://127.0.0.1:8545";
+// One RPC URL, or several comma-separated: the site falls back to the next when one fails or rate-limits.
+const RPC_URLS = ((import.meta.env.VITE_RPC_URL as string | undefined) ?? "http://127.0.0.1:8545")
+  .split(",")
+  .map((u) => u.trim())
+  .filter(Boolean);
+export const RPC_URL = RPC_URLS[0];
 
 export const deployment: Deployment | undefined = Object.entries(deployments).find(([path]) =>
   path.endsWith(`/${CHAIN_ID}.json`),
@@ -33,22 +38,28 @@ export const deployment: Deployment | undefined = Object.entries(deployments).fi
 export const client: PublicClient = createPublicClient({
   chain: CHAIN_ID === unichainSepolia.id ? unichainSepolia : { ...foundry, id: CHAIN_ID },
   // Public RPCs can be slow under load: wait longer and retry quietly before a refresh counts as failed.
-  transport: http(RPC_URL, CHAIN_ID === 31337 ? undefined : { timeout: 30_000, retryCount: 4, retryDelay: 1_500 }),
+  transport:
+    CHAIN_ID === 31337
+      ? http(RPC_URL)
+      : fallback(RPC_URLS.map((u) => http(u, { timeout: 30_000, retryCount: 2, retryDelay: 1_500 }))),
   // Bundle the many reads of one refresh into a few multicalls: public RPCs rate-limit busy pages.
   batch: CHAIN_ID === 31337 ? undefined : { multicall: true },
 }) as PublicClient;
 
 // Known contestants. The registry stores addresses only; names are display labels.
+// The second AI's model is chosen per run (agent/live.py --ai2-model); its display name is a build setting.
+const AI2_NAME = (import.meta.env.VITE_AI2_NAME as string | undefined) ?? "AI · ERNIE";
+
 export type Kind = "ai" | "ai2" | "bot" | "tight" | "guest" | "other";
 export const LABELS: Record<string, { name: string; kind: Kind }> = {
   "0x70997970c51812dc3a010c7d01b50e0d17dc79c8": { name: "AI · Nemotron", kind: "ai" },
-  "0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc": { name: "AI · ERNIE", kind: "ai2" },
+  "0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc": { name: AI2_NAME, kind: "ai2" },
   "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc": { name: "Volatility bot", kind: "bot" },
   "0x90f79bf6eb2c4f870365e785982e1f101e93b906": { name: "Tight bot", kind: "tight" },
   "0x15d34aaf54267db7d7c367839aaf71a00a2c6a65": { name: "Your agent", kind: "guest" },
   // Testnet contestant wallets (agent/live.py on Unichain Sepolia).
   "0xa4b4a60fa76a1d25bce442e2c5bdc542305face7": { name: "AI · Nemotron", kind: "ai" },
-  "0x8ff40e31dff6a909230a6b308e2505e60cc83ba6": { name: "AI · ERNIE", kind: "ai2" },
+  "0x8ff40e31dff6a909230a6b308e2505e60cc83ba6": { name: AI2_NAME, kind: "ai2" },
   "0x51a76f12da29b24f984697b6676922a88d78150f": { name: "Volatility bot", kind: "bot" },
   "0xa08cce857237f228c8a5650327da57cefa911ee0": { name: "Tight bot", kind: "tight" },
   // Testnet: the builder's wallet plays as "your agent" when registered from the website.

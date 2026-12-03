@@ -9,10 +9,10 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { foundry, unichainSepolia } from "viem/chains";
-import { client, deployment } from "./chain";
+import { client, deployment, RPC_URL } from "./chain";
 
 export const CHAIN_ID = Number(import.meta.env.VITE_CHAIN_ID ?? 31337);
-const RPC_URL = (import.meta.env.VITE_RPC_URL as string | undefined) ?? "http://127.0.0.1:8545";
+
 export const IS_LOCAL = CHAIN_ID === 31337;
 export const CHAIN: Chain = CHAIN_ID === unichainSepolia.id ? unichainSepolia : { ...foundry, id: CHAIN_ID };
 
