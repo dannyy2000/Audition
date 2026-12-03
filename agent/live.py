@@ -75,7 +75,12 @@ class Chain:
         # Public RPCs rate-limit (HTTP 429): retry reads with backoff instead of crashing.
         # Short, capped retries: a refused request (HTTP 429) must not stall a round for minutes.
         retry = ExceptionRetryConfiguration(errors=(ReqConnectionError, HTTPError, Timeout), retries=4, backoff_factor=0.25)
-        self.w3 = Web3(Web3.HTTPProvider(rpc, exception_retry_configuration=retry, request_kwargs={"timeout": 20}))
+        # Several RPCs (comma-separated) let a public-chain run switch provider when one rate-limits (HTTP 429).
+        self.providers = [
+            Web3.HTTPProvider(u.strip(), exception_retry_configuration=retry, request_kwargs={"timeout": 20})
+            for u in rpc.split(",") if u.strip()
+        ]
+        self.w3 = Web3(self.providers[0])
         if not self.w3.is_connected():
             sys.exit(f"cannot reach {rpc}: start anvil and deploy first (see script/Deploy.s.sol)")
         self.d = deployment
@@ -154,7 +159,8 @@ class Chain:
             except Exception as e:  # a rate-limited send was rejected, not sent: wait and retry
                 if "429" not in str(e) or attempt == 7:
                     raise
-                time.sleep(3 * (attempt + 1))
+                self.rotate()
+                time.sleep(1 + attempt)
 
     def _send(self, fn, sender: str, value: int = 0):
         # 50% gas headroom: some calls (e.g. a final settlement on handover) do more work if the clock has moved on
@@ -166,16 +172,29 @@ class Chain:
             raise RuntimeError(f"transaction failed: {tx.hex()}")
         return receipt
 
+    def rotate(self) -> None:
+        """Switch to the next RPC provider (if more than one was given)."""
+        if len(self.providers) > 1:
+            i = self.providers.index(self.w3.provider) if self.w3.provider in self.providers else 0
+            self.w3.provider = self.providers[(i + 1) % len(self.providers)]
+
     def send_many(self, calls):
         """Send one transaction per (fn, sender) without waiting in between (each sender is its own wallet, so their
         nonces don't collide), then wait for all of them. Returns a receipt or the exception, per call."""
         sent = []
         for fn, sender in calls:
-            try:
-                gas = fn.estimate_gas({"from": sender})
-                sent.append(fn.transact({"from": sender, "gas": gas * 3 // 2}))
-            except Exception as e:  # noqa: BLE001 - reported per call
-                sent.append(e)
+            for attempt in range(6):
+                try:
+                    gas = fn.estimate_gas({"from": sender})
+                    sent.append(fn.transact({"from": sender, "gas": gas * 3 // 2}))
+                    break
+                except Exception as e:  # noqa: BLE001 - reported per call
+                    if "429" in str(e) and attempt < 5:  # rate-limited: switch provider, wait briefly, retry
+                        self.rotate()
+                        time.sleep(1 + attempt)
+                        continue
+                    sent.append(e)
+                    break
         out = []
         for tx in sent:
             if isinstance(tx, Exception):
@@ -568,7 +587,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=None,
                     help="market seed for --synthetic/--demo prices (default: a new random one each run, printed so any "
                          "run can be replayed exactly)")
-    ap.add_argument("--rpc", default="http://127.0.0.1:8545", help="e.g. https://sepolia.unichain.org for testnet")
+    ap.add_argument("--rpc", default="http://127.0.0.1:8545",
+                    help="RPC URL, or several comma-separated (testnet: the runner switches when one rate-limits)")
     ap.add_argument("--deployment", default=None, help="default: deployments/<chain id>.json")
     ap.add_argument("--log", default=os.path.join(ROOT, "agent", "logs", "live.jsonl"))
     args = ap.parse_args()
@@ -579,7 +599,7 @@ def main() -> None:
     names = (args.contestants or ("ai,ai2,volbot,tight" if args.demo else "ai,volbot")).split(",")
 
     if args.deployment is None:
-        chain_id = Web3(Web3.HTTPProvider(args.rpc)).eth.chain_id
+        chain_id = Web3(Web3.HTTPProvider(args.rpc.split(",")[0])).eth.chain_id
         args.deployment = os.path.join(ROOT, "deployments", f"{chain_id}.json")
     with open(args.deployment) as f:
         chain = Chain(args.rpc, json.load(f))
