@@ -242,13 +242,41 @@ export async function loadSeason(d: Deployment): Promise<Season> {
 
 type Log = { args: Record<string, unknown>; transactionHash: string; blockNumber: bigint; logIndex: number };
 
+/** Event search that public RPCs accept: in chunks of at most 900 blocks, always with an address, and incremental
+ * (each refresh only scans blocks it hasn't seen). A local chain gets one plain query. */
+const CHUNK = 900n;
+const scanned = new Map<string, { to: bigint; logs: Log[] }>();
+async function getEvents(address: Address | Address[], abi: unknown, eventName: string): Promise<Log[]> {
+  const from = BigInt(deployment?.deployBlock ?? 0);
+  if (CHAIN_ID === 31337) {
+    return client.getContractEvents({ address, abi: abi as never, eventName, fromBlock: from } as never) as Promise<Log[]>;
+  }
+  const key = `${[address].flat().join(",")}:${eventName}`;
+  const cached = scanned.get(key) ?? { to: from - 1n, logs: [] };
+  const latest = await client.getBlockNumber();
+  for (let start = cached.to + 1n; start <= latest; start += CHUNK) {
+    const end = start + CHUNK - 1n > latest ? latest : start + CHUNK - 1n;
+    const logs = (await client.getContractEvents({
+      address,
+      abi: abi as never,
+      eventName,
+      fromBlock: start,
+      toBlock: end,
+    } as never)) as Log[];
+    cached.logs.push(...logs);
+    cached.to = end;
+  }
+  scanned.set(key, cached);
+  return cached.logs;
+}
+
 /** Promotions, bonds, vault moves, settlements and new seasons, in on-chain order. */
 async function loadLifecycle(d: Deployment): Promise<LifecycleEvent[]> {
-  const ev = (address: Address | undefined, abi: unknown, eventName: string) =>
-    client.getContractEvents({ address, abi: abi as never, eventName, fromBlock: BigInt(deployment?.deployBlock ?? 0) } as never) as Promise<Log[]>;
-  const [seasons, promoted, bonds, rebalances, settles, removed] = await Promise.all([
-    ev(d.bondManager, abis.BondManager, "SeasonStarted"),
-    ev(undefined, abis.ContestRegistry, "Promoted"),
+  const ev = getEvents;
+  const seasons = await ev(d.bondManager, abis.BondManager, "SeasonStarted");
+  const allRegistries = [d.registry, ...seasons.map((e) => e.args.registry as Address)];
+  const [promoted, bonds, rebalances, settles, removed] = await Promise.all([
+    ev(allRegistries, abis.ContestRegistry, "Promoted"),
     ev(d.bondManager, abis.BondManager, "BondPosted"),
     ev(d.vault, abis.AuditionVault, "Rebalanced"),
     ev(d.vault, abis.AuditionVault, "Settled"),
@@ -324,11 +352,11 @@ async function loadLifecycle(d: Deployment): Promise<LifecycleEvent[]> {
 async function loadReveals(d: Deployment, reg: Address): Promise<Reveal[]> {
   const abi = abis.ContestRegistry as never;
   const [revealed, scored] = await Promise.all([
-    client.getContractEvents({ address: reg, abi, eventName: "Revealed", fromBlock: BigInt(deployment?.deployBlock ?? 0) }),
-    client.getContractEvents({ address: reg, abi, eventName: "EpochScored", fromBlock: BigInt(deployment?.deployBlock ?? 0) }),
+    getEvents(reg, abi, "Revealed"),
+    getEvents(reg, abi, "EpochScored"),
   ]);
   const incumbent = new Map<number, number>();
-  for (const e of scored as { args: { epoch: bigint; incumbentReturnWad: bigint } }[]) {
+  for (const e of scored as unknown as { args: { epoch: bigint; incumbentReturnWad: bigint } }[]) {
     incumbent.set(Number(e.args.epoch), 100 * num(e.args.incumbentReturnWad));
   }
   const recent = (revealed as { args: Record<string, unknown>; transactionHash: string }[]).slice(-60);
