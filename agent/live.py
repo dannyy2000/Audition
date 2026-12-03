@@ -73,8 +73,9 @@ class Chain:
         from web3.providers.rpc.utils import ExceptionRetryConfiguration
 
         # Public RPCs rate-limit (HTTP 429): retry reads with backoff instead of crashing.
-        retry = ExceptionRetryConfiguration(errors=(ReqConnectionError, HTTPError, Timeout), retries=8, backoff_factor=1.5)
-        self.w3 = Web3(Web3.HTTPProvider(rpc, exception_retry_configuration=retry))
+        # Short, capped retries: a refused request (HTTP 429) must not stall a round for minutes.
+        retry = ExceptionRetryConfiguration(errors=(ReqConnectionError, HTTPError, Timeout), retries=4, backoff_factor=0.25)
+        self.w3 = Web3(Web3.HTTPProvider(rpc, exception_retry_configuration=retry, request_kwargs={"timeout": 20}))
         if not self.w3.is_connected():
             sys.exit(f"cannot reach {rpc}: start anvil and deploy first (see script/Deploy.s.sol)")
         self.d = deployment
@@ -287,6 +288,7 @@ class Runner:
         self.spacing = 60
 
     def write(self, rec: dict) -> None:
+        rec.setdefault("t", time.strftime("%H:%M:%S"))  # wall-clock time, to spot stalls on a public chain
         self.log.write(json.dumps(rec) + "\n")
         self.log.flush()
 
